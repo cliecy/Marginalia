@@ -24,7 +24,7 @@
     "markdown-it": "14.3.3",
     "markdown-it-texmath": "1.0.0",
     "mermaid": "11.17.2",
-    "mygo-runtime": "0.6.4",
+    "mygo-runtime": "0.11.1",
     "react": "19.1.1",
     "react-dom": "19.1.1",
     "vite": "7.3.7",

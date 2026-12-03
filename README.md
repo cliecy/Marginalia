@@ -16,7 +16,7 @@ Marginalia 是一款 macOS / Windows / Linux 桌面应用：把一个与 Obsidia
 
 ## 安装与构建
 
-开发需要 Go 与 Node.js。桌面版由 [MyGo](https://github.com/egoist/mygo)（v0.6.4）驱动各系统的 WebView（macOS 用 WKWebView，Windows 用 WebView2，Linux 用 WebKitGTK 4.1），界面是 `frontend/` 的 React 应用，不依赖 cgo，三个平台都可交叉编译。
+开发需要 Go 与 Node.js。桌面版由 [MyGo](https://github.com/egoist/mygo)（v0.11.1）驱动各系统的 WebView（macOS 用 WKWebView，Windows 用 WebView2，Linux 用 WebKitGTK 4.1），界面是 `frontend/` 的 React 应用，不依赖 cgo，三个平台都可交叉编译。
 
 ```sh
 npm --prefix frontend ci
