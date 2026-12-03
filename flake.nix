@@ -5,45 +5,56 @@
 
   outputs = { nixpkgs, ... }:
     let
-      releases = {
-        x86_64-linux = {
-          arch = "amd64";
-          sha256 = "c8c6f67de74a13ec2ddceed357ff87123a16b42b0b59585d4c4b2f0920d2bcbd";
-        };
-        aarch64-linux = {
-          arch = "arm64";
-          sha256 = "8c41ccbb0c38eec4ceae5fb09f9d94af92ef7e84475315c531076250b6a6e500";
-        };
-      };
+      config = builtins.fromJSON (builtins.readFile ./mygo.json);
     in {
-      packages = builtins.mapAttrs (system: release:
+      packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          marginalia = pkgs.stdenvNoCC.mkDerivation (final: {
+          nodeModules = pkgs.importNpmLock.buildNodeModules {
+            npmRoot = ./frontend;
+            inherit (pkgs) nodejs;
+          };
+          runtimeLibs = with pkgs; [ glib gtk3 webkitgtk_4_1 gdk-pixbuf cairo libsoup_3 ];
+          marginalia = pkgs.buildGo127Module {
             pname = "marginalia";
-            version = "0.2.2";
-            src = pkgs.fetchurl {
-              url = "https://github.com/cliecy/Marginalia/releases/download/v${final.version}/marginalia-${final.version}-linux-${release.arch}.tar.gz";
-              inherit (release) sha256;
-            };
-            sourceRoot = ".";
-            nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.wrapGAppsHook3 ];
-            buildInputs = [ pkgs.glibc pkgs.gtk3 pkgs.webkitgtk_4_1 ];
+            inherit (config) version;
+            src = ./.;
+            vendorHash = "sha256-TBEJwqm/EO9F/3y1GD5GEnOwseL8y16KYF1YroQOiv4=";
+            nativeBuildInputs = [ pkgs.nodejs pkgs.wrapGAppsHook3 ];
+            buildInputs = runtimeLibs;
+            buildPhase = ''
+              runHook preBuild
+              cp -r ${nodeModules}/node_modules frontend/
+              chmod -R u+w frontend/node_modules
+              go tool mygo build
+              runHook postBuild
+            '';
+            nativeCheckInputs = [ pkgs.git ];
+            checkPhase = ''
+              runHook preCheck
+              export GOFLAGS="''${GOFLAGS//-trimpath/}"
+              go test ./...
+              runHook postCheck
+            '';
+            dontWrapGApps = true;
             installPhase = ''
               runHook preInstall
+              pushd build/linux-${pkgs.stdenv.hostPlatform.go.GOARCH}
               install -Dm755 marginalia "$out/libexec/marginalia"
               install -Dm644 icon.png "$out/libexec/icon.png"
               install -Dm644 marginalia.desktop "$out/share/applications/marginalia.desktop"
               install -Dm644 marginalia.png "$out/share/icons/hicolor/1024x1024/apps/marginalia.png"
               mkdir -p "$out/bin"
               makeWrapper "$out/libexec/marginalia" "$out/bin/marginalia" \
-                --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath [ pkgs.gtk3 pkgs.webkitgtk_4_1 ]}" \
+                "''${gappsWrapperArgs[@]}" \
+                --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
                 --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.git pkgs.openssh pkgs.xdg-utils ]}"
+              popd
               runHook postInstall
             '';
             meta.mainProgram = "marginalia";
-          });
+          };
         in { inherit marginalia; default = marginalia; }
-      ) releases;
+      );
     };
 }
