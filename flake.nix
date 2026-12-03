@@ -21,7 +21,7 @@
             src = ./.;
             vendorHash = "sha256-TBEJwqm/EO9F/3y1GD5GEnOwseL8y16KYF1YroQOiv4=";
             nativeBuildInputs = [ pkgs.nodejs pkgs.wrapGAppsHook3 ];
-            buildInputs = runtimeLibs;
+            buildInputs = runtimeLibs ++ [ pkgs.gsettings-desktop-schemas ];
             buildPhase = ''
               runHook preBuild
               cp -r ${nodeModules}/node_modules frontend/
@@ -44,13 +44,15 @@
               install -Dm644 icon.png "$out/libexec/icon.png"
               install -Dm644 marginalia.desktop "$out/share/applications/marginalia.desktop"
               install -Dm644 marginalia.png "$out/share/icons/hicolor/1024x1024/apps/marginalia.png"
+              popd
+              runHook postInstall
+            '';
+            preFixup = ''
               mkdir -p "$out/bin"
               makeWrapper "$out/libexec/marginalia" "$out/bin/marginalia" \
                 "''${gappsWrapperArgs[@]}" \
                 --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
                 --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.git pkgs.openssh pkgs.xdg-utils ]}"
-              popd
-              runHook postInstall
             '';
             meta.mainProgram = "marginalia";
           };
