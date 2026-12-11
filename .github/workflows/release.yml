@@ -107,7 +107,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -l build/*/ dist/
-          gh release upload "$TAG" build/*/*Setup*.exe dist/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" build/*/*-setup-*.exe dist/*.zip --repo "$GITHUB_REPOSITORY" --clobber
 
   linux:
     name: Linux app

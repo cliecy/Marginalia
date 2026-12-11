@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -36,10 +35,10 @@ func (v *Vault) ReadBytes(rel string) (string, []byte, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if !isFile(p) {
+	if !v.isFile(p) {
 		return "", nil, NotFound("file not found")
 	}
-	data, err := os.ReadFile(p)
+	data, err := v.readFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil, NotFound("file not found")
 	}
@@ -59,7 +58,7 @@ func (v *Vault) ReadNote(rel string) (*Note, error) {
 	if !IsText(filepath.Base(p)) {
 		return nil, Invalid("not a text file")
 	}
-	info, err := os.Stat(p)
+	info, err := v.stat(p)
 	if err != nil {
 		return nil, err
 	}
@@ -77,10 +76,10 @@ func (v *Vault) ReadText(rel string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !isFile(p) {
+	if !v.isFile(p) {
 		return "", NotFound("file not found")
 	}
-	data, err := os.ReadFile(p)
+	data, err := v.readFile(p)
 	if err != nil {
 		return "", err
 	}
@@ -102,11 +101,11 @@ func (v *Vault) WriteNote(rel, content string, baseETag *string) (*WriteResult, 
 	if !IsText(filepath.Base(p)) {
 		return nil, Invalid("only text files can be edited")
 	}
-	if exists(p) {
-		if !isFile(p) {
+	if v.exists(p) {
+		if !v.isFile(p) {
 			return nil, Invalid("not a file")
 		}
-		current, err := os.ReadFile(p)
+		current, err := v.readFile(p)
 		if err != nil {
 			return nil, err
 		}
@@ -117,10 +116,10 @@ func (v *Vault) WriteNote(rel, content string, baseETag *string) (*WriteResult, 
 		return nil, Conflict("the note was deleted or moved since it was opened")
 	}
 	data := []byte(content)
-	if err := atomicWrite(p, data); err != nil {
+	if err := v.atomicWrite(p, data); err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(p)
+	info, err := v.stat(p)
 	if err != nil {
 		return nil, err
 	}
@@ -136,11 +135,11 @@ func (v *Vault) Create(rel, content string, folder bool) (*WriteResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if exists(p) {
+	if v.exists(p) {
 		return nil, Conflict("a file or folder with that name already exists")
 	}
 	if folder {
-		if err := os.MkdirAll(p, 0o777); err != nil {
+		if err := v.mkdirAll(p, 0o777); err != nil {
 			return nil, err
 		}
 		return &WriteResult{Path: v.mustRel(p)}, nil
@@ -170,10 +169,10 @@ func (v *Vault) Delete(rel string) error {
 	if p == v.root {
 		return Invalid("cannot delete the vault root")
 	}
-	info, err := os.Stat(p)
+	info, err := v.stat(p)
 	switch {
 	case err == nil && info.IsDir():
-		entries, err := os.ReadDir(p)
+		entries, err := v.readDir(p)
 		if err != nil {
 			return err
 		}
@@ -183,13 +182,13 @@ func (v *Vault) Delete(rel string) error {
 			}
 		}
 		for _, entry := range entries {
-			if err := os.Remove(filepath.Join(p, entry.Name())); err != nil {
+			if err := v.remove(filepath.Join(p, entry.Name())); err != nil {
 				return err
 			}
 		}
-		return os.Remove(p)
+		return v.remove(p)
 	case err == nil && info.Mode().IsRegular():
-		return os.Remove(p)
+		return v.remove(p)
 	default:
 		return NotFound("file not found")
 	}
@@ -220,18 +219,18 @@ func (v *Vault) Upload(folder, filename string, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dir, 0o777); err != nil {
+	if err := v.mkdirAll(dir, 0o777); err != nil {
 		return "", err
 	}
 	candidate := filepath.Join(dir, stem+suffix)
-	for exists(candidate) {
+	for v.exists(candidate) {
 		token := make([]byte, 3)
 		if _, err := rand.Read(token); err != nil {
 			return "", err
 		}
 		candidate = filepath.Join(dir, stem+"-"+hex.EncodeToString(token)+suffix)
 	}
-	if err := atomicWrite(candidate, data); err != nil {
+	if err := v.atomicWrite(candidate, data); err != nil {
 		return "", err
 	}
 	return v.mustRel(candidate), nil

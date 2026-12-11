@@ -18,7 +18,7 @@
     "codemirror": "6.0.2",
     "d3-force": "3.0.0",
     "diff": "8.0.4",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.1",
     "highlight.js": "11.11.1",
     "katex": "0.16.22",
     "markdown-it": "14.3.3",

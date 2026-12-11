@@ -64,7 +64,7 @@ func (v *Vault) Tree() []*Node {
 }
 
 func (v *Vault) walkTree(dir string) []*Node {
-	entries, err := os.ReadDir(dir)
+	entries, err := v.readDir(dir)
 	if err != nil {
 		return []*Node{}
 	}
@@ -115,7 +115,7 @@ func (v *Vault) Files(notesOnly bool) []string {
 }
 
 func (v *Vault) walkFiles(dir string, notesOnly bool, out *[]string) {
-	entries, err := os.ReadDir(dir) // sorted by name, like sorted() in Python
+	entries, err := v.readDir(dir) // sorted by name, like sorted() in Python
 	if err != nil {
 		return
 	}
@@ -153,7 +153,7 @@ func (v *Vault) walkFiles(dir string, notesOnly bool, out *[]string) {
 // reach search results, the index or AI context).
 func (v *Vault) listableLink(full string) bool {
 	target := realpath(full)
-	return v.contains(target) && !v.hiddenBelow(target) && isFile(target)
+	return v.contains(target) && !v.hiddenBelow(target) && v.isFile(target)
 }
 
 // mustRelLexical returns the vault-relative path of full without resolving

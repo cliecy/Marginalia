@@ -1,7 +1,6 @@
 package vault
 
 import (
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -242,10 +241,10 @@ func (v *Vault) Move(src, dst string, updateLinks bool) (*MoveResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !exists(source) {
+	if !v.exists(source) {
 		return nil, NotFound("file not found")
 	}
-	if exists(destination) {
+	if v.exists(destination) {
 		return nil, Conflict("destination already exists")
 	}
 	oldRel, err := v.Rel(source)
@@ -263,17 +262,17 @@ func (v *Vault) Move(src, dst string, updateLinks bool) (*MoveResult, error) {
 		return nil, Invalid("cannot move a folder into itself")
 	}
 	touched := []string{}
-	if updateLinks && isFile(source) {
+	if updateLinks && v.isFile(source) {
 		ix := v.Index()
 		touched, err = v.rewriteLinks(ix, oldRel, newRel)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0o777); err != nil {
+	if err := v.mkdirAll(filepath.Dir(destination), 0o777); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(source, destination); err != nil {
+	if err := v.rename(source, destination); err != nil {
 		return nil, err
 	}
 	return &MoveResult{Path: newRel, UpdatedLinksIn: touched}, nil
@@ -306,7 +305,7 @@ func (v *Vault) rewriteLinks(ix *Index, oldRel, newRel string) ([]string, error)
 			continue
 		}
 		abs := filepath.Join(v.root, filepath.FromSlash(note))
-		data, err := os.ReadFile(abs)
+		data, err := v.readFile(abs)
 		if err != nil {
 			continue
 		}
@@ -325,7 +324,7 @@ func (v *Vault) rewriteLinks(ix *Index, oldRel, newRel string) ([]string, error)
 		if err != nil {
 			continue
 		}
-		if err := atomicWrite(target, []byte(updated)); err != nil {
+		if err := v.atomicWrite(target, []byte(updated)); err != nil {
 			return touched, err
 		}
 		touched = append(touched, note)

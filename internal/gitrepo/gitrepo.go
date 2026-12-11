@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,9 @@ type Repo struct {
 	root string
 	cfg  atomic.Pointer[repoConfig]
 
+	configMu sync.Mutex // guards hooksDir creation during Reconfigure
+	hooksDir string     // private empty directory; repository hooks never run
+
 	mu       sync.Mutex        // guards pending, retried, timer, syncing, lastSync
 	pending  map[string]string // path -> commit message
 	retried  map[string]bool   // paths re-queued once after a failed commit
@@ -73,9 +77,11 @@ type Repo struct {
 
 // repoConfig is the part of a Repo that Reconfigure replaces.
 type repoConfig struct {
-	enabled bool
-	delay   time.Duration
-	env     []string
+	enabled    bool
+	delay      time.Duration
+	env        []string
+	hooksPath  string
+	filterArgs []string
 }
 
 // New returns the repository at opts.Root. It is enabled only when
@@ -83,13 +89,23 @@ type repoConfig struct {
 // reports {"enabled": false} and refuses Sync.
 func New(opts Options) *Repo {
 	r := &Repo{root: opts.Root, pending: map[string]string{}, retried: map[string]bool{}}
-	r.cfg.Store(newConfig(opts.Root, opts))
+	r.cfg.Store(r.newConfig(opts))
 	return r
 }
 
 // newConfig derives a Repo's settings from opts for the work tree root.
-func newConfig(root string, opts Options) *repoConfig {
-	_, err := os.Stat(filepath.Join(root, ".git"))
+func (r *Repo) newConfig(opts Options) *repoConfig {
+	_, err := os.Stat(filepath.Join(r.root, ".git"))
+	enabled := opts.Enabled && err == nil
+	if enabled && r.hooksDir == "" {
+		dir, err := os.MkdirTemp("", "marginalia-no-hooks-")
+		if err != nil {
+			slog.Error("cannot disable git hooks", "err", err)
+			enabled = false // fail closed rather than run repository hooks
+		} else {
+			r.hooksDir = dir
+		}
+	}
 	env := os.Environ()
 	env = append(env,
 		"GIT_AUTHOR_NAME="+opts.AuthorName,
@@ -101,7 +117,58 @@ func newConfig(root string, opts Options) *repoConfig {
 	if opts.SSHKey != "" {
 		env = append(env, "GIT_SSH_COMMAND="+SSHCommand(opts.SSHKey))
 	}
-	return &repoConfig{enabled: opts.Enabled && err == nil, delay: opts.Delay, env: env}
+	filterArgs, err := gitFilterArgs(r.root, env, r.hooksDir)
+	if err != nil {
+		slog.Error("cannot inspect git filters", "err", err)
+		enabled = false // fail closed rather than run repository commands
+	}
+	return &repoConfig{enabled: enabled, delay: opts.Delay, env: env, hooksPath: r.hooksDir, filterArgs: filterArgs}
+}
+
+// gitFilterArgs returns command-line overrides for every filter named by the
+// repository config. A .gitattributes file can select these commands, so an
+// untrusted vault could otherwise execute code during git add/checkout even
+// with hooks disabled. Empty commands and required=false make filters no-ops.
+func gitFilterArgs(root string, env []string, hooksPath string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	args := []string{"-c", "safe.directory=*", "-c", "core.hooksPath=" + hooksPath, "config", "--local", "--includes", "--null", "--list"}
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = root
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	for _, entry := range strings.Split(string(out), "\x00") {
+		key, _, ok := strings.Cut(entry, "\n")
+		if !ok || len(key) < len("filter..") || !strings.EqualFold(key[:len("filter.")], "filter.") {
+			continue
+		}
+		rest := key[len("filter."):]
+		dot := strings.LastIndexByte(rest, '.')
+		if dot <= 0 {
+			continue
+		}
+		switch strings.ToLower(rest[dot+1:]) {
+		case "clean", "process", "smudge", "required":
+			names[rest[:dot]] = true
+		}
+	}
+	keys := make([]string, 0, len(names))
+	for name := range names {
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	var overrides []string
+	for _, name := range keys {
+		for _, suffix := range []string{"clean", "process", "smudge"} {
+			overrides = append(overrides, "-c", "filter."+name+"."+suffix+"=")
+		}
+		overrides = append(overrides, "-c", "filter."+name+".required=false")
+	}
+	return overrides, nil
 }
 
 // Reconfigure applies new options (opts.Root is ignored) to the running
@@ -110,7 +177,9 @@ func newConfig(root string, opts Options) *repoConfig {
 // they are committed even when auto-commit was just switched off. A sync in
 // progress finishes with the environment it started with.
 func (r *Repo) Reconfigure(opts Options) {
-	r.cfg.Store(newConfig(r.root, opts))
+	r.configMu.Lock()
+	defer r.configMu.Unlock()
+	r.cfg.Store(r.newConfig(opts))
 }
 
 // SSHCommand is the GIT_SSH_COMMAND used with a deploy key: the key only,
@@ -164,10 +233,12 @@ func (r *Repo) run(check bool, timeout time.Duration, args ...string) (string, e
 func (r *Repo) runInput(stdin string, check bool, timeout time.Duration, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	full := append([]string{"-c", "safe.directory=*", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false"}, args...)
+	cfg := r.cfg.Load()
+	full := append([]string{"-c", "safe.directory=*", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + cfg.hooksPath}, cfg.filterArgs...)
+	full = append(full, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.Dir = r.root
-	cmd.Env = r.cfg.Load().env
+	cmd.Env = cfg.env
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -415,6 +486,13 @@ func (r *Repo) Close() {
 		r.timer = nil
 	}
 	r.mu.Unlock()
+	r.configMu.Lock()
+	hooksDir := r.hooksDir
+	r.hooksDir = ""
+	r.configMu.Unlock()
+	if hooksDir != "" {
+		_ = os.RemoveAll(hooksDir)
+	}
 }
 
 // ------------------------------------------------------------------ sync
@@ -514,6 +592,7 @@ func (r *Repo) Status() (Status, error) {
 		return Status{}, err
 	}
 	remote, branch := pystr.Strip(remoteOut), pystr.Strip(branchOut)
+	remote = redactURLCredentials(remote)
 	behind, ahead := 0, 0
 	if remote != "" {
 		if behind, ahead, err = r.counts("origin/" + branch); err != nil {
@@ -575,7 +654,7 @@ func (r *Repo) Sync() (*SyncResult, error) {
 
 	at := time.Now().Format("2006-01-02T15:04:05-0700")
 	if err != nil {
-		msg := err.Error()
+		msg := redactURLCredentials(err.Error())
 		if pystr.Len(msg) > 500 {
 			msg = pystr.Head(msg, 500)
 		}
@@ -583,7 +662,7 @@ func (r *Repo) Sync() (*SyncResult, error) {
 		r.mu.Lock()
 		r.lastSync = failed
 		r.mu.Unlock()
-		return nil, err
+		return nil, errors.New(msg)
 	}
 	result.At = at
 	r.mu.Lock()
@@ -645,6 +724,18 @@ func (r *Repo) doSync() (*SyncResult, error) {
 	}
 	return &SyncResult{OK: true, Pulled: behind, Pushed: aheadAfter, Changed: changed}, nil
 }
+
+// redactURLCredentials removes userinfo from remote URLs before they are
+// returned through the API or written to logs and sync errors.
+func redactURLCredentials(text string) string {
+	if u, err := url.Parse(strings.TrimSpace(text)); err == nil && u.User != nil {
+		u.User = nil
+		return u.String()
+	}
+	return remoteCredentialRE.ReplaceAllString(text, "$1")
+}
+
+var remoteCredentialRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^/\s]+@`)
 
 // RunAutosync calls Sync every interval until ctx is cancelled, logging
 // failures. It returns immediately when interval is not positive.

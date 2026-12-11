@@ -5,7 +5,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -156,7 +155,7 @@ func (s *Server) rawFile(w http.ResponseWriter, r *http.Request, st *state) erro
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(target)
+	f, err := st.vault.Open(rel)
 	if err != nil {
 		return errorf(http.StatusNotFound, "file not found")
 	}

@@ -12,12 +12,15 @@
 package vault
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 
@@ -112,11 +115,44 @@ func (v *Vault) Clean(rel string) (string, error) {
 		return "", Invalid("invalid path")
 	}
 	for _, part := range strings.Split(rel, "/") {
-		if part == "" || part == "." || part == ".." || strings.HasPrefix(part, ".") {
+		if !validComponent(part) {
 			return "", Invalid("invalid path")
 		}
 	}
 	return rel, nil
+}
+
+// validComponent rejects path components that are unsafe on the host OS.
+// Windows aliases components ending in a space or dot, so a component such
+// as ".. " can become a parent traversal even though it is not literally
+// "..". Colons introduce alternate data streams and drive-relative paths.
+func validComponent(part string) bool {
+	if part == "" || part == "." || part == ".." || strings.HasPrefix(part, ".") {
+		return false
+	}
+	return runtime.GOOS != "windows" || !unsafeWindowsComponent(part)
+}
+
+func unsafeWindowsComponent(part string) bool {
+	if strings.ContainsRune(part, ':') || strings.HasSuffix(part, " ") || strings.HasSuffix(part, ".") {
+		return true
+	}
+	base := part
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	base = strings.ToUpper(strings.TrimRight(base, " "))
+	switch base {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	if len([]rune(base)) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) {
+		switch []rune(base)[3] {
+		case '1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³':
+			return true
+		}
+	}
+	return false
 }
 
 // Resolve cleans rel and returns the absolute path it designates, following
@@ -142,7 +178,7 @@ func (v *Vault) resolveExact(rel string) (string, error) {
 		return "", Invalid("invalid path")
 	}
 	for _, part := range strings.Split(rel, "/") {
-		if part == "" || part == "." || part == ".." || strings.HasPrefix(part, ".") {
+		if !validComponent(part) {
 			return "", Invalid("invalid path")
 		}
 	}
@@ -271,27 +307,125 @@ func joinRealpath(base, rest string, seen map[string]*string) (string, bool) {
 	return base, true
 }
 
+// Open opens a vault file through an os.Root, so the final open cannot escape
+// the vault through a symlink or a platform-specific path alias.
+func (v *Vault) Open(rel string) (*os.File, error) {
+	target, err := v.Resolve(rel)
+	if err != nil {
+		return nil, err
+	}
+	root, name, err := v.openTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.Open(name)
+}
+
+// openTarget opens the vault root and returns target's root-relative name.
+// The caller must close root. All filesystem operations on untrusted paths
+// use this handle rather than reopening an absolute path after validation.
+func (v *Vault) openTarget(target string) (*os.Root, string, error) {
+	rel, err := filepath.Rel(v.root, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, "", Invalid("path escapes the vault")
+	}
+	root, err := os.OpenRoot(v.root)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, filepath.ToSlash(rel), nil
+}
+
+func (v *Vault) readFile(target string) ([]byte, error) {
+	root, name, err := v.openTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(name)
+}
+
+func (v *Vault) readDir(target string) ([]os.DirEntry, error) {
+	root, name, err := v.openTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return fs.ReadDir(root.FS(), name)
+}
+
+func (v *Vault) stat(target string) (os.FileInfo, error) {
+	root, name, err := v.openTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.Stat(name)
+}
+
+func (v *Vault) mkdirAll(target string, mode os.FileMode) error {
+	if err := os.MkdirAll(v.root, 0o777); err != nil {
+		return err
+	}
+	root, name, err := v.openTarget(target)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.MkdirAll(name, mode)
+}
+
+func (v *Vault) remove(target string) error {
+	root, name, err := v.openTarget(target)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.Remove(name)
+}
+
+func (v *Vault) rename(source, destination string) error {
+	root, src, err := v.openTarget(source)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	dst, err := filepath.Rel(v.root, destination)
+	if err != nil || dst == ".." || strings.HasPrefix(dst, ".."+string(filepath.Separator)) {
+		return Invalid("path escapes the vault")
+	}
+	return root.Rename(src, filepath.ToSlash(dst))
+}
+
 // atomicWrite replaces path with data without ever exposing a partial file:
 // the bytes go to a hidden temporary file in the same directory, are fsynced,
 // get the previous file's permissions (0644 for new files) and are renamed
 // into place. Missing parent directories are created.
-func atomicWrite(target string, data []byte) error {
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o777); err != nil {
+func (v *Vault) atomicWrite(target string, data []byte) error {
+	if err := os.MkdirAll(v.root, 0o777); err != nil {
 		return err
 	}
-	mode := os.FileMode(0o644)
-	if info, err := os.Stat(target); err == nil {
-		mode = info.Mode().Perm()
-	}
-	tmp, err := os.CreateTemp(dir, ".*.tmp")
+	root, name, err := v.openTarget(target)
 	if err != nil {
 		return err
 	}
-	name := tmp.Name()
+	defer root.Close()
+	dir := filepath.ToSlash(filepath.Dir(name))
+	if err := root.MkdirAll(dir, 0o777); err != nil {
+		return err
+	}
+	mode := os.FileMode(0o644)
+	if info, err := root.Stat(name); err == nil {
+		mode = info.Mode().Perm()
+	}
+	tmp, tmpName, err := createTempInRoot(root, dir)
+	if err != nil {
+		return err
+	}
 	fail := func(err error) error {
 		_ = tmp.Close()
-		_ = os.Remove(name)
+		_ = root.Remove(tmpName)
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
@@ -303,25 +437,41 @@ func atomicWrite(target string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return fail(err)
 	}
-	if err := os.Chmod(name, mode); err != nil {
-		_ = os.Remove(name)
+	if err := root.Chmod(tmpName, mode); err != nil {
+		_ = root.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(name, target); err != nil {
-		_ = os.Remove(name)
+	if err := root.Rename(tmpName, name); err != nil {
+		_ = root.Remove(tmpName)
 		return err
 	}
 	return nil
 }
 
+func createTempInRoot(root *os.Root, dir string) (*os.File, string, error) {
+	for range 100 {
+		var token [16]byte
+		if _, err := rand.Read(token[:]); err != nil {
+			return nil, "", err
+		}
+		name := dir + "/." + hex.EncodeToString(token[:]) + ".tmp"
+		f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return f, name, err
+	}
+	return nil, "", errors.New("vault: cannot allocate a temporary file")
+}
+
 // isFile reports whether p exists and is a regular file (following symlinks).
-func isFile(p string) bool {
-	info, err := os.Stat(p)
+func (v *Vault) isFile(p string) bool {
+	info, err := v.stat(p)
 	return err == nil && info.Mode().IsRegular()
 }
 
 // exists reports whether p exists (following symlinks).
-func exists(p string) bool {
-	_, err := os.Stat(p)
+func (v *Vault) exists(p string) bool {
+	_, err := v.stat(p)
 	return err == nil
 }

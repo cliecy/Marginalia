@@ -2,6 +2,7 @@
   "name": "Marginalia",
   "identifier": "com.cliecy.marginalia",
   "version": "0.2.2",
+  "slug": "marginalia",
   "copyright": "© 2026 Cliecy",
   "devUrl": "http://localhost:5173",
   "devCommand": "npm --prefix frontend run dev:app",

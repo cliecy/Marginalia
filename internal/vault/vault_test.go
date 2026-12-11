@@ -474,6 +474,9 @@ func TestNewRequiresDirectory(t *testing.T) {
 	if len(v.Tree()) != 0 || len(v.Files(false)) != 0 {
 		t.Error("missing root should look empty")
 	}
+	if _, err := v.WriteNote("new.md", "content", nil); err != nil {
+		t.Fatalf("WriteNote did not recreate a missing vault root: %v", err)
+	}
 }
 
 func TestConcurrentAccess(t *testing.T) {

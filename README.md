@@ -35,7 +35,7 @@ go tool mygo build -platform "linux/amd64,linux/arm64"        # Linux：二进�
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
 | macOS | `.dmg` | ad-hoc 签名、未公证：首次打开需要在 Finder 中右键 →「打开」，或在「系统设置 → 隐私与安全性」中允许 |
-| Windows | `Marginalia Setup …exe`、便携 zip | 安装包未签名，SmartScreen 提示时选「更多信息 → 仍要运行」；per-user 安装到 `%LOCALAPPDATA%\Programs\Marginalia` |
+| Windows | `marginalia-setup-…exe`、便携 zip | 安装包未签名，SmartScreen 提示时选「更多信息 → 仍要运行」；per-user 安装到 `%LOCALAPPDATA%\Programs\Marginalia` |
 | Linux | `.deb`、`.tar.gz` | deb 装到 `/opt/marginalia`，在 `/usr/bin` 放 `marginalia` 命令；tar.gz 免 root，内含 `install.sh`，装到 `~/.local/marginalia.app`，命令在 `~/.local/bin/marginalia` |
 | 无头 | `marginalia-serve-…tar.gz / .zip` | 不开窗口的 `marginalia serve`，见下文 |
 
@@ -46,7 +46,7 @@ go tool mygo build -platform "linux/amd64,linux/arm64"        # Linux：二进�
 - **NixOS**（x86_64 / aarch64）：启用 `nix-command` 和 `flakes` 后，运行 `nix run github:cliecy/Marginalia` 启动桌面版，或用 `nix profile install github:cliecy/Marginalia` 安装到个人环境。flake 使用官方 Linux 发行包，并提供 WebKitGTK 运行依赖。
 - **Ubuntu / Debian**：`sudo apt install ./marginalia_0.2.0_amd64.deb`（依赖 libgtk-3 与 libwebkit2gtk-4.1-0，由包声明自动安装）。
 - **Omarchy / Arch / 其他 Linux**：下载 `marginalia-<版本>-linux-<架构>.tar.gz`，与解压出的 `install.sh` 同目录执行 `sh install.sh`（或把 tar.gz 路径作为参数传给它），装进 `~/.local`，免 root；卸载用 `sh install.sh --uninstall`。已在 Omarchy 上验证。
-- **Windows**：运行 `Marginalia Setup <版本> <架构>.exe`（未签名，SmartScreen 提示时选「更多信息 → 仍要运行」），或解压便携 zip 直接运行 `Marginalia.exe`。
+- **Windows**：运行 `marginalia-setup-<版本>-<架构>.exe`（未签名，SmartScreen 提示时选「更多信息 → 仍要运行」），或解压便携 zip 直接运行 `Marginalia.exe`。
 - **macOS**：打开 .dmg，把 Marginalia.app 拖进「应用程序」。
 
 安装后，应用里的可执行文件也提供命令行模式：
