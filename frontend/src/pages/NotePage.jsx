@@ -193,12 +193,25 @@ export default function NotePage({ active }) {
   const saved = useRef({ content: "", etag: null, path: null, eol: "\n" });
   const saveTimer = useRef(null);
   const saveQueue = useRef(Promise.resolve());
+  // Saves queued (including the one running) and the write actually on the wire.
+  // Both matter: while a save is in flight the disk snapshot is about to move,
+  // so comparing against the old one must not decide that the editor is saved.
+  const pendingSaves = useRef(0);
+  const inflight = useRef(null);
+  const saveRef = useRef(null);
   const latest = useRef({ path, content });
   latest.current = { path, content };
   const statusRef = useRef(status);
-  statusRef.current = status;
   const loadSeq = useRef(0);
   const handled = useRef(null);
+
+  // Keeps statusRef as eager as the state, so async save steps and timers see
+  // the current status even before React renders again.
+  const applyStatus = useCallback((next) => {
+    const value = typeof next === "function" ? next(statusRef.current) : next;
+    statusRef.current = value;
+    setStatus(value);
+  }, []);
 
   const isText = !!path && TEXT_EXT.test(path);
   const showAi = inspectorShown && tab === "ai";
@@ -207,31 +220,54 @@ export default function NotePage({ active }) {
   }, [showAi]);
 
   // ------------------------------------------------------------- saving
+  /** Debounces one autosave; only the latest edit's timer survives. */
+  const scheduleSave = useCallback(() => {
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      if (statusRef.current !== "conflict") saveRef.current?.();
+    }, 1200);
+  }, []);
+
   /** Writes the open note. Resolves to false when it could not be saved (error or conflict). */
   const doSave = useCallback(async (force, { keepalive = false } = {}) => {
     clearTimeout(saveTimer.current);
+    saveTimer.current = null;
     const { path: current, content: text } = latest.current;
     if (!current || !TEXT_EXT.test(current) || saved.current.path !== current) return true;
+    // A queued save may run after an earlier one hit a conflict; never overwrite
+    // the other version unless the user explicitly chose 「保留我的版本」 (force).
+    if (!force && statusRef.current === "conflict") return false;
     if (text === saved.current.content && !force) {
-      setStatus((s) => (s === "conflict" ? s : "saved"));
+      applyStatus("saved");
       return true;
     }
-    setStatus("saving");
+    applyStatus("saving");
     const { eol } = saved.current;
+    inflight.current = { path: current, content: text };
     try {
       const body = eol === "\r\n" ? text.replace(/\r?\n/g, "\r\n") : text;
       const result = await api.save(current, body, force ? null : saved.current.etag, { keepalive });
       if (saved.current.path === current) saved.current = { path: current, content: text, etag: result.etag, eol };
-      setStatus(latest.current.content === text ? "saved" : "dirty");
+      const stillHere = latest.current.path === current;
+      if (stillHere && latest.current.content !== text) {
+        // The user kept editing (or undid the edit) while this write was in flight:
+        // what is on screen is not what just landed on disk, so save it again.
+        applyStatus("dirty");
+        if (statusRef.current !== "conflict") scheduleSave();
+      } else if (stillHere) {
+        applyStatus("saved");
+      }
       ctx.events.emit("note:saved", { path: current });
       return true;
     } catch (err) {
       const conflict = err instanceof ApiError && err.status === 409 && err.code !== "no_vault";
-      setStatus(conflict ? "conflict" : "error");
+      applyStatus(conflict ? "conflict" : "error");
       if (!conflict) toast.err(`保存失败：${err.message}`);
       return false;
+    } finally {
+      inflight.current = null;
     }
-  }, [ctx.events]);
+  }, [applyStatus, ctx.events, scheduleSave]);
 
   /**
    * Saves now (queued behind a save in flight, so etags stay in order).
@@ -239,36 +275,62 @@ export default function NotePage({ active }) {
    */
   const save = useCallback(
     (force = false, options) => {
-      saveQueue.current = saveQueue.current.then(() => doSave(force, options));
+      pendingSaves.current += 1;
+      const run = saveQueue.current.then(() => doSave(force, options));
+      saveQueue.current = run.then(
+        (result) => {
+          pendingSaves.current -= 1;
+          return result;
+        },
+        (err) => {
+          pendingSaves.current -= 1;
+          throw err;
+        },
+      );
       return saveQueue.current;
     },
     [doSave],
   );
+  saveRef.current = save;
 
   const onEdit = useCallback(
     (text) => {
       latest.current = { ...latest.current, content: text };
       setContent(text);
       clearTimeout(saveTimer.current);
-      if (text === saved.current.content) {
-        setStatus((s) => (s === "conflict" ? s : "saved"));
-        return;
-      }
-      setStatus((s) => (s === "conflict" ? s : "dirty"));
-      saveTimer.current = setTimeout(() => statusRef.current !== "conflict" && save(), 1200);
+      saveTimer.current = null;
+      const now = statusRef.current;
+      if (now === "conflict") return;
+      if (now === "saved" && pendingSaves.current === 0 && !inflight.current && text === saved.current.content) return;
+      // Even when the text equals the last known disk content, an in-flight save
+      // (or a non-saved status) means the disk is about to change underneath us;
+      // keep it dirty and let the debounce write the screen's content back.
+      applyStatus("dirty");
+      scheduleSave();
     },
-    [save],
+    [applyStatus, scheduleSave],
   );
 
   // The page may go away at any moment (a reload, a closing window, the app
   // hidden): write the edit now rather than when the 1.2 s timer would have.
   useEffect(() => {
-    const unsaved = () => !!saved.current.path && latest.current.content !== saved.current.content;
+    const unsaved = () => {
+      if (!saved.current.path) return false;
+      const { path: current, content: text } = latest.current;
+      if (text !== saved.current.content) return true;
+      // The editor shows the old disk content while a save of something else is
+      // in flight (A → B saving → user undid back to A): A still needs writing.
+      const writing = inflight.current;
+      return !!writing && writing.path === current && writing.content !== text;
+    };
+    const writesOutstanding = () => pendingSaves.current > 0 || !!inflight.current;
     const flush = () => {
       if (unsaved() && statusRef.current !== "conflict") save(false, { keepalive: true });
     };
     const beforeUnload = (event) => {
-      if (!unsaved()) return;
+      // Keep the browser's leave warning while a write is still in flight. A
+      // keepalive save queued behind it can only start once that write settles.
+      if (!unsaved() && !writesOutstanding()) return;
       flush();
       event.preventDefault();
       event.returnValue = "";
@@ -343,7 +405,7 @@ export default function NotePage({ active }) {
         saved.current = { path: target, content: "", etag: null, eol: "\n" };
         setDocKey(seq);
         setContent("");
-        setStatus("saved");
+        applyStatus("saved");
         return;
       }
       setLoading(true);
@@ -354,7 +416,7 @@ export default function NotePage({ active }) {
         saved.current = { path: target, content: text, etag: note.etag, eol: eolOf(note.content) };
         setDocKey(seq);
         setContent(text);
-        setStatus("saved");
+        applyStatus("saved");
         if (hints?.mode) setMode(hints.mode);
         if (hints?.anchor) scrollToAnchor(hints.anchor);
         // A note opened to be written (a new one): the caret goes to its end.
@@ -368,7 +430,7 @@ export default function NotePage({ active }) {
         if (seq === loadSeq.current) setLoading(false);
       }
     },
-    [save, setMode],
+    [applyStatus, save, setMode],
   );
 
   // Follow the route while this page is showing.
@@ -395,8 +457,8 @@ export default function NotePage({ active }) {
     const text = toLF(note.content);
     saved.current = { path: current, content: text, etag: note.etag, eol: eolOf(note.content) };
     setContent(text);
-    setStatus("saved");
-  }, []);
+    applyStatus("saved");
+  }, [applyStatus]);
 
   // Files changed under us (sync, organize, a move that rewrote links).
   useEffect(
