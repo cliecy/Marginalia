@@ -2,6 +2,10 @@ name: Release
 
 # Push a tag that matches the version in mygo.json to build and publish:
 #   git tag v0.2.0 && git push origin v0.2.0
+#
+# The release starts as a draft and is only published once every platform's
+# assets have been uploaded and checked against the expected manifest. Re-running
+# workflow_dispatch on an existing tag keeps an already public release public.
 on:
   push:
     tags: ["v*"]
@@ -32,13 +36,19 @@ jobs:
             echo "::error::tag $TAG does not match mygo.json version $version"
             exit 1
           fi
-      - name: Create the release
+      - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          if output="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1)"; then
+            echo "Release $TAG already exists (isDraft=$output); leaving its draft/published state unchanged."
+          elif printf '%s\n' "$output" | grep -q "release not found"; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
               --title "Marginalia 拾页 $TAG" --generate-notes
+            echo "Created draft release $TAG; it will be published after all assets are uploaded."
+          else
+            printf '%s\n' "$output" >&2
+            exit 1
           fi
 
   macos:
@@ -174,3 +184,62 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/*.tar.gz dist/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+
+  publish:
+    name: Verify assets and publish the release
+    needs: [release, macos, windows, linux, serve]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Verify the release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version mygo.json)"
+          expected=(
+            "marginalia-${version}-amd64.dmg"
+            "marginalia-${version}-arm64.dmg"
+            "marginalia-setup-${version}-amd64.exe"
+            "marginalia-setup-${version}-arm64.exe"
+            "marginalia-${TAG}-windows-amd64.zip"
+            "marginalia-${TAG}-windows-arm64.zip"
+            "marginalia_${version}_amd64.deb"
+            "marginalia_${version}_arm64.deb"
+            "marginalia-${version}-linux-amd64.tar.gz"
+            "marginalia-${version}-linux-arm64.tar.gz"
+            "marginalia-serve-${TAG}-linux-amd64.tar.gz"
+            "marginalia-serve-${TAG}-linux-arm64.tar.gz"
+            "marginalia-serve-${TAG}-windows-amd64.zip"
+            "marginalia-serve-${TAG}-windows-arm64.zip"
+          )
+          assets="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"')"
+          status=0
+          for name in "${expected[@]}"; do
+            size="$(printf '%s\n' "$assets" | awk -v name="$name" '$1 == name { print $2; exit }')"
+            if [ -z "$size" ]; then
+              echo "::error::release $TAG is missing asset: $name"
+              status=1
+            elif [ "$size" -le 0 ]; then
+              echo "::error::release $TAG asset $name is empty (size $size)"
+              status=1
+            fi
+          done
+          if [ "$status" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All ${#expected[@]} expected assets are present and non-empty."
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          is_draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          if [ "$is_draft" = "true" ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+            echo "Published release $TAG."
+          else
+            echo "Release $TAG is already published; leaving it public."
+          fi
