@@ -1,5 +1,7 @@
 # Marginalia 拾页
 
+[![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/marginalia)
+
 Marginalia 是一款 macOS / Windows / Linux 桌面应用：把一个与 Obsidian 兼容的 Markdown 文件夹变成带 AI 的个人知识库。你可以在其中阅读和编辑笔记、查看反向链接与知识图谱、和 AI 对话并让它整理知识库，每次修改都会记入 git 历史；同时它向本机的 AI 工具（Claude Code、Codex、Magpie 等）开放 REST、OpenAPI 与 MCP 接口。
 
 > 界面风格受 [Magpie](https://github.com/yetone/magpie) 启发。
