@@ -19,7 +19,7 @@
             pname = "marginalia";
             inherit (config) version;
             src = ./.;
-            vendorHash = "sha256-TBEJwqm/EO9F/3y1GD5GEnOwseL8y16KYF1YroQOiv4=";
+            vendorHash = "sha256-N4wNfLNV883l7WMwZKlmrOsAwancqMXTEbItCt7nlLY=";
             nativeBuildInputs = [ pkgs.nodejs pkgs.wrapGAppsHook3 ];
             buildInputs = runtimeLibs ++ [ pkgs.gsettings-desktop-schemas ];
             buildPhase = ''
