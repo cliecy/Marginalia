@@ -104,7 +104,8 @@ The [release workflow](.github/workflows/release.yml) runs when a `v*` tag is pu
 4. Put the real release notes in while the builds run. The draft appears within a minute (`gh release view vX.Y.Z --json isDraft,body`). Write your notes above the generated `## What's Changed` and `**Full Changelog**` part, which stays at the bottom, and apply them with `gh release edit vX.Y.Z --notes-file notes.md`. If the release was published before you got there, edit it the same way.
 5. Watch the run: `gh run list --workflow release.yml --limit 1`, then `gh run watch <run-id>`.
 6. After it finishes, check:
-   - `gh release view vX.Y.Z --json isDraft,isLatest,assets --jq '.isDraft, .isLatest, (.assets | length)'` gives `false`, `true`, `14`.
+   - `gh release view vX.Y.Z --json isDraft,assets --jq '.isDraft, (.assets | length)'` gives `false` and `14`.
+   - `gh api repos/cliecy/Marginalia/releases/latest --jq .tag_name` gives `vX.Y.Z`, and `gh release list --limit 2` shows `Latest` on it. (`gh release view` has no `isLatest` field.)
    - The asset names match the previous release apart from the version: `marginalia-<v>-{amd64,arm64}.dmg`, `marginalia-setup-<v>-{amd64,arm64}.exe`, `marginalia-v<v>-windows-{amd64,arm64}.zip`, `marginalia_<v>_{amd64,arm64}.deb`, `marginalia-<v>-linux-{amd64,arm64}.tar.gz` and `marginalia-serve-v<v>-{linux,windows}-{amd64,arm64}.{tar.gz,zip}`.
    - The notes render correctly on the release page and match the CHANGELOG section.
    - The CI run for the release commit on `main` is green.
