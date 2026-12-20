@@ -420,6 +420,7 @@ func (c *Client) streamChat(ctx context.Context, body any, read func(io.Reader, 
 		return &Error{Message: "读取 AI 响应失败：" + err.Error(), Err: err}
 	})
 }
+
 // Complete is Stream collecting the whole answer.
 func (c *Client) Complete(ctx context.Context, model string, messages []Message) (string, error) {
 	var out strings.Builder

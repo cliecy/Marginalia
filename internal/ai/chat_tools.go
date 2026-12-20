@@ -42,6 +42,7 @@ type ChatRequest struct {
 	Selection string
 	Tools     *bool
 }
+
 // PreparedChat holds the assembled messages and tool configuration ready to
 // stream via Run. Calling PrepareChat before writing SSE headers lets HTTP
 // handlers return pre-stream validation errors (e.g. 404) as JSON.
