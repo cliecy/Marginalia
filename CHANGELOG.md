@@ -6,11 +6,14 @@
 
 ## 未发布
 
+## v0.2.5 - 2026-12-20
+
 ### 安全
 - 升级依赖，修复 6 个 Dependabot 安全提醒：前端 vite 7.3.8（开发服务器远程代码执行）、KaTeX 0.18.2（Mermaid 内嵌的 KaTeX 也统一到这个版本）、semver 6.3.2；Go 依赖 klauspost/compress 1.20.2、cloudflare/circl 1.6.3。(#4)
 
 ### 开发与发布
-- 新增 `AGENTS.md`（仓库维护指南）和本更新日志。
+- 新增 `AGENTS.md`（仓库维护指南）和本更新日志。(#5)
+- Release 工作流里的 GitHub Actions 钉到提交 SHA，与 CI 一致；Go 代码统一 gofmt 格式；README 更正 Nix flake 的说明（从源码构建）。(#PRNUM)
 
 ## v0.2.4 - 2026-12-16
 

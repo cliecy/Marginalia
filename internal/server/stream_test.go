@@ -28,6 +28,7 @@ type fakeOpenAI struct {
 	gate     chan struct{}
 	chatFn   func(w http.ResponseWriter, r *http.Request, body map[string]any)
 }
+
 func newFakeOpenAI(t *testing.T, replies ...string) *fakeOpenAI {
 	t.Helper()
 	f := &fakeOpenAI{replies: replies, status: 200}
@@ -335,7 +336,7 @@ func TestChatToolCallingStreamsProposalsAndApplies(t *testing.T) {
 			flusher.Flush()
 			return
 		}
-		sendChunk(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content":"已生成修改建议。"}}}})
+		sendChunk(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "已生成修改建议。"}}}})
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		flusher.Flush()
 	}

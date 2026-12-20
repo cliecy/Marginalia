@@ -70,7 +70,7 @@ Cross-platform packages: `go tool mygo build -platform "darwin/arm64,darwin/amd6
 
 If CI fails and the cause isn't clear, reproduce locally with `go vet ./...` and `CGO_ENABLED=0 go test ./...` first, then the other steps above.
 
-Lint: there is no linter config. CI's checks are `go vet`, `mygo vet`, govulncheck and npm audit. `gofmt -l .` currently lists `internal/ai/chat_tools.go`, `internal/ai/client.go` and `internal/server/stream_test.go`, and CI doesn't enforce gofmt. Run `gofmt -w` on the Go files you change. Don't reformat unrelated files in a feature PR; a format-only PR is fine.
+Lint: there is no linter config. CI's checks are `go vet`, `mygo vet`, govulncheck and npm audit. CI doesn't enforce gofmt, but the tree is gofmt-clean: `gofmt -l .` (ignoring `frontend/node_modules`) should print nothing. Run `gofmt -w` on the Go files you change.
 
 ### Dependency changes
 
