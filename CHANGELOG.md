@@ -13,7 +13,7 @@
 
 ### 开发与发布
 - 新增 `AGENTS.md`（仓库维护指南）和本更新日志。(#5)
-- Release 工作流里的 GitHub Actions 钉到提交 SHA，与 CI 一致；Go 代码统一 gofmt 格式；README 更正 Nix flake 的说明（从源码构建）。(#PRNUM)
+- Release 工作流里的 GitHub Actions 钉到提交 SHA，与 CI 一致；Go 代码统一 gofmt 格式；README 更正 Nix flake 的说明（从源码构建）。(#6)
 
 ## v0.2.4 - 2026-12-16
 
