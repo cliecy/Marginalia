@@ -201,6 +201,7 @@ go tool mygo dev        # 启动 Vite（npm run dev:app，端口 5173），编�
 - 检查与测试：`go vet ./... && go tool mygo vet . && CGO_ENABLED=0 go test ./...`
 - 前端构建检查：`cd frontend && npx vite build --outDir /tmp/marginalia-check --emptyOutDir`
 - 开发版与正式版共用数据目录和设置；需要隔离时用 `NOTES_DATA_DIR=/某个/临时目录 go tool mygo dev`。
+- 维护流程（发版、更新日志、Issue 与 PR 处理）见 [AGENTS.md](AGENTS.md)，各版本变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 项目结构
 
