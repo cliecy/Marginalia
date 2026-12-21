@@ -68,8 +68,20 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --prefix frontend
+      - name: Import pinned macOS release identity
+        env:
+          MACOS_RELEASE_P12: ${{ secrets.MACOS_RELEASE_P12 }}
+          MACOS_RELEASE_PASSWORD: ${{ secrets.MACOS_RELEASE_PASSWORD }}
+        run: bash "$GITHUB_WORKSPACE/.github/import-macos-key.sh"
+      - name: Use the signing hook for both Mac architectures
+        run: |
+          jq '.macos.signCommand = "bash .github/sign-app.sh %1"' mygo.json > mygo.json.tmp
+          mv mygo.json.tmp mygo.json
       - name: Build the app and disk images
         run: go tool mygo build -platform "darwin/arm64,darwin/amd64"
+      - name: Remove temporary signing keychain
+        if: always() && env.RELEASE_KEYCHAIN != ''
+        run: security delete-keychain "$RELEASE_KEYCHAIN"
       - name: Upload the disk images
         env:
           GH_TOKEN: ${{ github.token }}
