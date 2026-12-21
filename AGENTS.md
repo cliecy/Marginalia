@@ -124,7 +124,7 @@ Existing release notes are in Simplified Chinese (v0.2.4 is the model: `gh relea
 
 ## 升级注意
 - <changed defaults, renamed assets, new requirements, anything users must do; write 无 if nothing>
-- macOS 版是 ad-hoc 签名、未公证，首次打开需要右键 →「打开」；Windows 安装包未签名，SmartScreen 提示时选「更多信息 → 仍要运行」。
+- macOS 版是 固定自签名、未公证，首次打开需要右键 →「打开」；Windows 安装包未签名，SmartScreen 提示时选「更多信息 → 仍要运行」。
 
 ## 开发与发布
 - <CI, build and dependency changes that users don't notice>
