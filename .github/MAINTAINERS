@@ -1,0 +1,3 @@
+# GitHub logins of the maintainers (see AGENTS.md). PRs from anyone else are external.
+# Read from main by .github/workflows/pr-review.yml.
+cliecy

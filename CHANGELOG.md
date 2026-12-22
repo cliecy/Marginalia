@@ -1,12 +1,16 @@
 # 更新日志
 
-本文件记录 Marginalia 拾页每个版本中用户能感觉到的变化。每合并一个 PR，就在「未发布」里加一条；发版时把「未发布」改成版本号和日期，再从这里整理 GitHub Release 的说明。维护流程见 [AGENTS.md](AGENTS.md)。
+本文件记录 Marginalia 拾页每个版本中用户能感觉到的变化。每合并一个 PR，就在「未发布」里加一条；发版时 `scripts/prepare_release.py` 把「未发布」改成版本号和日期，GitHub Release 的说明也由这里的内容自动生成。维护流程见 [AGENTS.md](AGENTS.md)。
 
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：修 bug 发 patch，加新功能发 minor。
 
 ## 未发布
 
-- macOS 发行版开始使用固定自签证书，后续更新沿用同一签名。应用未经 Apple 公证，从旧版升级时可能需要重新授权。
+### 变化
+- macOS 发行版开始使用固定自签证书，后续更新沿用同一签名。应用未经 Apple 公证，从旧版升级时可能需要重新授权。(#8)
+
+### 开发与发布
+- 发版改为自动完成：合并发版 PR 后，由 GitHub Actions 构建、签名、打标签、生成说明并发布；每个 PR 增加合并检查。(#9)
 
 ## v0.2.5 - 2026-12-20
 

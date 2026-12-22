@@ -1,64 +1,110 @@
 name: Release
 
-# Push a tag that matches the version in mygo.json to build and publish:
-#   git tag v0.2.0 && git push origin v0.2.0
+# Merging a "Release vX.Y.Z" PR is the only step. When CI passes on main, this looks for the commit
+# that introduced the version in mygo.json. If that version has no published release and the commit's
+# own CI passed, it builds and signs that commit, checks the assets, tags it, publishes the release
+# with notes from CHANGELOG.md and opens the Homebrew tap PR.
 #
-# The release starts as a draft and is only published once every platform's
-# assets have been uploaded and checked against the expected manifest. Re-running
-# workflow_dispatch on an existing tag keeps an already public release public.
+# Every later passing CI run on main retries a release that failed. To retry at once, use
+# Actions → Release → Run workflow. With dry_run it builds, signs and checks the current version,
+# even if it is already released, and only keeps the result as workflow artifacts.
+#
+# Jobs that sign or publish use the `release` environment, which only main can use. Secrets:
+#   MACOS_RELEASE_P12, MACOS_RELEASE_PASSWORD  see .github/macos-signing.md
+#   TAP_TOKEN  optional: token for cliecy/homebrew-tap (contents and pull requests, read and write)
 on:
-  push:
-    tags: ["v*"]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing tag to (re)build, e.g. v0.2.0"
-        required: true
+      dry_run:
+        description: "Build, sign and check only; publish nothing"
+        type: boolean
+        default: false
 
-permissions:
-  contents: write # create the release and upload its files
+permissions: {}
 
-env:
-  TAG: ${{ inputs.tag || github.ref_name }}
+concurrency:
+  # One release at a time. Runs that publish nothing (dry runs, and CI runs the check job ignores) get
+  # their own group, because GitHub keeps one waiting run per group and they would replace a real one.
+  group: >-
+    ${{ (inputs.dry_run || (github.event_name == 'workflow_run' &&
+    (github.event.workflow_run.conclusion != 'success' || github.event.workflow_run.event != 'push')))
+    && format('release-{0}', github.run_id) || 'release' }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Create the release
+  check:
+    name: Find the release commit
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      release: ${{ steps.find.outputs.release }}
+      sha: ${{ steps.find.outputs.sha }}
+      version: ${{ steps.find.outputs.version }}
+      tag: ${{ steps.find.outputs.tag }}
+      tools: ${{ steps.tools.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.TAG }}
-      - name: Check the tag matches mygo.json
-        run: |
-          version="v$(jq -r .version mygo.json)"
-          if [ "$version" != "$TAG" ]; then
-            echo "::error::tag $TAG does not match mygo.json version $version"
-            exit 1
-          fi
-      - name: Create the draft release
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      # The app is built from the release commit, but the release and signing scripts come from this
+      # commit of main, so a fix to them also applies to a release that is already merged.
+      - name: Pin the release scripts
+        id: tools
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Decide whether to release
+        id: find
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if output="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1)"; then
-            echo "Release $TAG already exists (isDraft=$output); leaving its draft/published state unchanged."
-          elif printf '%s\n' "$output" | grep -q "release not found"; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-              --title "Marginalia 拾页 $TAG" --generate-notes
-            echo "Created draft release $TAG; it will be published after all assets are uploaded."
-          else
-            printf '%s\n' "$output" >&2
-            exit 1
-          fi
+          args=()
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then args+=(--manual); fi
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          python3 -B scripts/release_check.py "${args[@]}"
+      - name: Check that the release has notes
+        if: steps.find.outputs.release == 'true'
+        env:
+          SHA: ${{ steps.find.outputs.sha }}
+          VERSION: ${{ steps.find.outputs.version }}
+        run: |
+          git show "$SHA:CHANGELOG.md" > "$RUNNER_TEMP/CHANGELOG.md"
+          python3 -B scripts/prepare_release.py --root "$RUNNER_TEMP" notes "$VERSION"
 
   macos:
     name: macOS app
-    needs: release
+    needs: check
+    if: needs.check.outputs.release == 'true'
     runs-on: macos-latest
+    environment: release
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - name: Check out the signing scripts from main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.check.outputs.tools }}
+          path: .release-tools
+          sparse-checkout: .github
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -72,31 +118,45 @@ jobs:
         env:
           MACOS_RELEASE_P12: ${{ secrets.MACOS_RELEASE_P12 }}
           MACOS_RELEASE_PASSWORD: ${{ secrets.MACOS_RELEASE_PASSWORD }}
-        run: bash "$GITHUB_WORKSPACE/.github/import-macos-key.sh"
+        run: bash .release-tools/.github/import-macos-key.sh
       - name: Use the signing hook for both Mac architectures
         run: |
-          jq '.macos.signCommand = "bash .github/sign-app.sh %1"' mygo.json > mygo.json.tmp
+          jq '.macos.signCommand = "bash .release-tools/.github/sign-app.sh %1"' mygo.json > mygo.json.tmp
           mv mygo.json.tmp mygo.json
       - name: Build the app and disk images
         run: go tool mygo build -platform "darwin/arm64,darwin/amd64"
       - name: Remove temporary signing keychain
         if: always() && env.RELEASE_KEYCHAIN != ''
         run: security delete-keychain "$RELEASE_KEYCHAIN"
-      - name: Upload the disk images
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Collect the disk images
         run: |
-          ls -l build/*/
-          gh release upload "$TAG" build/*/*.dmg --repo "$GITHUB_REPOSITORY" --clobber
+          mkdir -p assets
+          cp build/*/*.dmg assets/
+          ls -l assets
+      - name: Keep the disk images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assets-macos
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   windows:
     name: Windows app
-    needs: release
+    needs: check
+    if: needs.check.outputs.release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -124,21 +184,33 @@ jobs:
             [ -f "$dir/icon.png" ] && cp "$dir/icon.png" "dist/$stage/"
             (cd dist && zip -qr "$stage.zip" "$stage")
           done
-      - name: Upload the installers and archives
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Collect the installers and archives
         run: |
-          ls -l build/*/ dist/
-          gh release upload "$TAG" build/*/*-setup-*.exe dist/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+          mkdir -p assets
+          cp build/*/*-setup-*.exe dist/*.zip assets/
+          ls -l assets
+      - name: Keep the installers and archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assets-windows
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   linux:
     name: Linux app
-    needs: release
+    needs: check
+    if: needs.check.outputs.release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -150,21 +222,35 @@ jobs:
       - run: npm ci --prefix frontend
       - name: Build the app, debs and archives
         run: go tool mygo build -platform "linux/amd64,linux/arm64"
-      - name: Upload the debs and archives
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Collect the debs and archives
         run: |
-          ls -l build/*/
-          gh release upload "$TAG" build/*/*.deb build/*/*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+          mkdir -p assets
+          cp build/*/*.deb build/*/*.tar.gz assets/
+          ls -l assets
+      - name: Keep the debs and archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assets-linux
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   serve:
     name: marginalia serve (Linux, Windows)
-    needs: release
+    needs: check
+    if: needs.check.outputs.release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -192,66 +278,209 @@ jobs:
               fi
             done
           done
-      - name: Upload the archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" dist/*.tar.gz dist/*.zip --repo "$GITHUB_REPOSITORY" --clobber
-
-  publish:
-    name: Verify assets and publish the release
-    needs: [release, macos, windows, linux, serve]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Collect the archives
+        run: |
+          mkdir -p assets
+          cp dist/*.tar.gz dist/*.zip assets/
+          ls -l assets
+      - name: Keep the archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          ref: ${{ env.TAG }}
-      - name: Verify the release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
+          name: assets-serve
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  verify:
+    name: Verify assets and write the notes
+    needs: [check, macos, windows, linux, serve]
+    if: needs.check.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+    outputs:
+      dmg_arm64: ${{ steps.sums.outputs.dmg_arm64 }}
+      dmg_amd64: ${{ steps.sums.outputs.dmg_amd64 }}
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - name: Check out the release scripts from main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.check.outputs.tools }}
+          path: tools
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: assets-*
+          merge-multiple: true
+          path: release/assets
+      - name: Check that exactly the expected assets exist
         run: |
           set -euo pipefail
-          version="$(jq -r .version mygo.json)"
           expected=(
-            "marginalia-${version}-amd64.dmg"
-            "marginalia-${version}-arm64.dmg"
-            "marginalia-setup-${version}-amd64.exe"
-            "marginalia-setup-${version}-arm64.exe"
+            "marginalia-${VERSION}-amd64.dmg"
+            "marginalia-${VERSION}-arm64.dmg"
+            "marginalia-setup-${VERSION}-amd64.exe"
+            "marginalia-setup-${VERSION}-arm64.exe"
             "marginalia-${TAG}-windows-amd64.zip"
             "marginalia-${TAG}-windows-arm64.zip"
-            "marginalia_${version}_amd64.deb"
-            "marginalia_${version}_arm64.deb"
-            "marginalia-${version}-linux-amd64.tar.gz"
-            "marginalia-${version}-linux-arm64.tar.gz"
+            "marginalia_${VERSION}_amd64.deb"
+            "marginalia_${VERSION}_arm64.deb"
+            "marginalia-${VERSION}-linux-amd64.tar.gz"
+            "marginalia-${VERSION}-linux-arm64.tar.gz"
             "marginalia-serve-${TAG}-linux-amd64.tar.gz"
             "marginalia-serve-${TAG}-linux-arm64.tar.gz"
             "marginalia-serve-${TAG}-windows-amd64.zip"
             "marginalia-serve-${TAG}-windows-arm64.zip"
           )
-          assets="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"')"
           status=0
           for name in "${expected[@]}"; do
-            size="$(printf '%s\n' "$assets" | awk -v name="$name" '$1 == name { print $2; exit }')"
-            if [ -z "$size" ]; then
-              echo "::error::release $TAG is missing asset: $name"
-              status=1
-            elif [ "$size" -le 0 ]; then
-              echo "::error::release $TAG asset $name is empty (size $size)"
+            if [ ! -s "release/assets/$name" ]; then
+              echo "::error::$TAG is missing asset $name, or it is empty"
               status=1
             fi
           done
-          if [ "$status" -ne 0 ]; then
-            exit 1
+          count="$(find release/assets -type f | wc -l)"
+          if [ "$count" -ne "${#expected[@]}" ]; then
+            echo "::error::expected ${#expected[@]} assets, found $count"
+            ls -l release/assets
+            status=1
           fi
-          echo "All ${#expected[@]} expected assets are present and non-empty."
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+          exit "$status"
+      - name: Write the checksums and the release notes
+        id: sums
         run: |
           set -euo pipefail
-          is_draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
-          if [ "$is_draft" = "true" ]; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
-            echo "Published release $TAG."
-          else
-            echo "Release $TAG is already published; leaving it public."
+          python3 -B tools/scripts/prepare_release.py --root source notes "$VERSION" > release/notes.md
+          (cd release/assets && sha256sum -- *) | tee release/SHA256SUMS
+          for arch in arm64 amd64; do
+            sum="$(awk -v name="marginalia-$VERSION-$arch.dmg" '$2 == name { print $1 }' release/SHA256SUMS)"
+            echo "dmg_$arch=$sum" >> "$GITHUB_OUTPUT"
+          done
+          cat release/notes.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    name: Tag and publish the release
+    needs: [check, verify]
+    if: needs.check.outputs.release == 'true' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write # create the tag and the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ needs.check.outputs.sha }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Tag the release commit
+        run: |
+          set -euo pipefail
+          (cd release/assets && sha256sum --quiet -c ../SHA256SUMS)
+          tagged="$(git ls-remote "$GITHUB_SERVER_URL/$GH_REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n1 | cut -f1)"
+          if [ -z "$tagged" ]; then
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --jq .ref
+          elif [ "$tagged" != "$SHA" ]; then
+            echo "::error::tag $TAG points at $tagged, not at the release commit $SHA"
+            exit 1
           fi
+      - name: Upload to a draft release
+        run: |
+          set -euo pipefail
+          # A draft left by a failed run is replaced. Published releases are never touched.
+          gh api "repos/$GH_REPO/releases?per_page=100" --paginate \
+            --jq '.[] | select(.draft and .tag_name == env.TAG) | .id' | while read -r id; do
+            echo "Deleting leftover draft $id"
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done
+          gh release create "$TAG" --draft --verify-tag --title "Marginalia 拾页 $TAG" \
+            --notes-file release/notes.md release/assets/*
+      - name: Download the assets again and compare
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -D uploaded
+          diff -r release/assets uploaded
+      - name: Publish
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=false --latest
+          echo "Published $GITHUB_SERVER_URL/$GH_REPO/releases/tag/$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  homebrew:
+    name: Open the Homebrew tap PR
+    needs: [check, verify, publish]
+    if: needs.check.outputs.release == 'true' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions: {}
+    env:
+      TAP: cliecy/homebrew-tap
+      CASK: Casks/marginalia.rb
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Update the cask
+        id: tap
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+          ARM64: ${{ needs.verify.outputs.dmg_arm64 }}
+          AMD64: ${{ needs.verify.outputs.dmg_amd64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then echo "TAP_TOKEN is not set."; exit 1; fi
+          branch="marginalia-$VERSION"
+          base="$(gh api "repos/$TAP" --jq .default_branch)"
+          gh api "repos/$TAP/contents/$CASK?ref=$base" -H "Accept: application/vnd.github.raw" > old.rb
+          sed -E -e "s/^(  version \")[^\"]+\"/\1$VERSION\"/" \
+            -e "s/^(  sha256 arm: +\")[0-9a-f]{64}\"/\1$ARM64\"/" \
+            -e "s/^( +intel: +\")[0-9a-f]{64}\"/\1$AMD64\"/" old.rb > new.rb
+          grep -qF "version \"$VERSION\"" new.rb
+          grep -qE "^  sha256 arm: +\"$ARM64\"" new.rb
+          grep -qE "^ +intel: +\"$AMD64\"" new.rb
+          if cmp -s old.rb new.rb; then echo "The cask is already up to date."; exit 0; fi
+
+          head="$(gh api "repos/$TAP/git/ref/heads/$base" --jq .object.sha)"
+          # The branch may exist from an earlier attempt.
+          gh api "repos/$TAP/git/refs" -f ref="refs/heads/$branch" -f sha="$head" --silent ||
+            gh api "repos/$TAP/git/ref/heads/$branch" --silent
+          blob="$(gh api "repos/$TAP/contents/$CASK?ref=$branch" --jq .sha)"
+          gh api -X PUT "repos/$TAP/contents/$CASK" -f branch="$branch" -f sha="$blob" \
+            -f message="marginalia $VERSION" -f content="$(base64 -w0 new.rb)" --silent
+          url="$(gh api "repos/$TAP/pulls?state=open&head=${TAP%%/*}:$branch" --jq '.[0].html_url // empty')"
+          if [ -z "$url" ]; then
+            url="$(gh api "repos/$TAP/pulls" -f title="marginalia $VERSION" -f head="$branch" -f base="$base" \
+              -f body="Update Marginalia to [$VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION). The SHA-256 values are those of the published disk images." \
+              --jq .html_url)"
+          fi
+          echo "Homebrew: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Warn if the tap was not updated
+        if: steps.tap.outcome != 'success'
+        env:
+          ARM64: ${{ needs.verify.outputs.dmg_arm64 }}
+          AMD64: ${{ needs.verify.outputs.dmg_amd64 }}
+        run: |
+          echo "::warning title=Homebrew tap not updated::v$VERSION is published, but TAP_TOKEN is missing or was refused. Update $CASK in $TAP by hand: version $VERSION, arm $ARM64, intel $AMD64. Or fix the token and re-run this job."
