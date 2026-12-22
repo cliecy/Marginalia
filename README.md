@@ -32,7 +32,7 @@ go tool mygo build -platform "linux/amd64,linux/arm64"        # Linux：二进�
 
 桌面版运行依赖各系统的 WebView：Windows 10 需要先安装 [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)（Win11 自带）；Linux 需要 WebKitGTK 4.1（Debian/Ubuntu：`sudo apt install libwebkit2gtk-4.1-0`，Arch：`sudo pacman -S webkit2gtk-4.1`）。
 
-发布产物（Release CI 对每个 tag 自动构建）：
+发布产物（发版 PR 合并后由 Release CI 自动构建并发布）：
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
