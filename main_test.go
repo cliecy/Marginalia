@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"debug/macho"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -57,6 +59,48 @@ func TestAppInfoComesFromMygoJSON(t *testing.T) {
 	if got := readAppInfo().Version; got != "9.9.9" {
 		t.Fatalf("-X main.version: got %q", got)
 	}
+}
+
+// TestMacOSMinimumVersion checks that the version the app bundle declares
+// (LSMinimumSystemVersion, from mygo.json) is the one the Go linker writes
+// into the executables. A Go upgrade can raise the latter.
+func TestMacOSMinimumVersion(t *testing.T) {
+	var file struct {
+		MacOS struct{ MinimumSystemVersion string }
+	}
+	if err := json.Unmarshal(mygoJSON, &file); err != nil {
+		t.Fatal(err)
+	}
+	for _, arch := range []string{"arm64", "amd64"} {
+		exe := filepath.Join(t.TempDir(), "marginalia")
+		cmd := exec.Command("go", "build", "-o", exe, ".")
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=darwin", "GOARCH="+arch)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build for darwin/%s: %v\n%s", arch, err, out)
+		}
+		if got := machoMinOS(t, exe); got != file.MacOS.MinimumSystemVersion {
+			t.Errorf("darwin/%s needs macOS %s, but macos.minimumSystemVersion in mygo.json is %q", arch, got, file.MacOS.MinimumSystemVersion)
+		}
+	}
+}
+
+// machoMinOS returns the "minos" of a Mach-O file's LC_BUILD_VERSION, as "13.0".
+func machoMinOS(t *testing.T, path string) string {
+	t.Helper()
+	f, err := macho.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	const buildVersion = 0x32 // LC_BUILD_VERSION: cmd, cmdsize, platform, minos, …
+	for _, load := range f.Loads {
+		if raw := load.Raw(); len(raw) >= 16 && f.ByteOrder.Uint32(raw) == buildVersion {
+			v := f.ByteOrder.Uint32(raw[12:])
+			return fmt.Sprintf("%d.%d", v>>16, v>>8&0xff)
+		}
+	}
+	t.Fatalf("%s has no LC_BUILD_VERSION", path)
+	return ""
 }
 
 func TestVersionAndUsage(t *testing.T) {
