@@ -10,6 +10,9 @@
   "bindings": "frontend/src/lib/mygo.ts",
   "out": "build",
   "urlSchemes": ["marginalia"],
+  "macos": {
+    "minimumSystemVersion": "13.0"
+  },
   "linux": {
     "maintainer": "Cliecy <68729861+cliecy@users.noreply.github.com>",
     "comment": "带 AI 的个人知识库",

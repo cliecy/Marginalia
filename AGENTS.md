@@ -81,6 +81,7 @@ Lint: there is no linter config. CI's checks are `go vet`, `mygo vet`, govulnche
 
 ### Dependency changes
 
+- The Go linker decides the oldest macOS the executables support, and a Go upgrade can raise it. `macos.minimumSystemVersion` in `mygo.json` must say the same (`TestMacOSMinimumVersion` checks it). When it changes, update the README table, add a line under `### 升级注意` in the CHANGELOG, and tell the owner that `depends_on macos:` in the Homebrew cask must change too.
 - After any change to `go.mod` or `go.sum`, update `vendorHash` in [flake.nix](flake.nix), or the Nix build fails. Get the new hash from the error of `nix build .#default.goModules` (set `vendorHash = pkgs.lib.fakeHash;` first), run in the same `nixos/nix:2.36.1` image as CI.
 - `frontend/package.json` pins exact versions and uses `overrides` to keep Mermaid's KaTeX on the top-level version. Keep the lockfile diff limited to the packages you meant to change.
 - Dependabot alerts: fix them with the smallest upgrade that closes them, list each alert in the PR, and add a CHANGELOG line under 安全.

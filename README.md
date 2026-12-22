@@ -36,7 +36,7 @@ go tool mygo build -platform "linux/amd64,linux/arm64"        # Linux：二进�
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
-| macOS | `.dmg` | 固定自签名、未公证：首次打开需要在 Finder 中右键 →「打开」，或在「系统设置 → 隐私与安全性」中允许 |
+| macOS | `.dmg` | 需要 macOS 13 或更高版本。固定自签名、未公证：首次打开需要在 Finder 中右键 →「打开」，或在「系统设置 → 隐私与安全性」中允许 |
 | Windows | `marginalia-setup-…exe`、便携 zip | 安装包未签名，SmartScreen 提示时选「更多信息 → 仍要运行」；per-user 安装到 `%LOCALAPPDATA%\Programs\Marginalia` |
 | Linux | `.deb`、`.tar.gz` | deb 装到 `/opt/marginalia`，在 `/usr/bin` 放 `marginalia` 命令；tar.gz 免 root，内含 `install.sh`，装到 `~/.local/marginalia.app`，命令在 `~/.local/bin/marginalia` |
 | 无头 | `marginalia-serve-…tar.gz / .zip` | 不开窗口的 `marginalia serve`，见下文 |
