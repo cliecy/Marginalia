@@ -31,7 +31,7 @@ function rank(note, q, words) {
   if (title === q) return 0;
   if (title.startsWith(q)) return 1;
   if (title.includes(q)) return 2;
-  const path = fold(note.path);
+  const path = fold(note.path.replace(/\.md$/i, ""));
   if (words.every((word) => path.includes(word))) return 3;
   return inOrder(title, words.join("")) ? 4 : null;
 }

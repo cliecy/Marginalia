@@ -9,12 +9,22 @@ Marginalia 是一款 macOS / Windows / Linux 桌面应用：把一个与 Obsidia
 ## 功能
 
 - **笔记**：文件树、CodeMirror 编辑器、实时预览（KaTeX 公式、Mermaid 图表、代码高亮）、`[[双链]]` 与反向链接、全文搜索、附件上传。
+- **快速打开**：⌘P（Windows / Linux 为 Ctrl+P）输入笔记名的一部分，回车打开；名字对不上时可以直接转到全文搜索。
+- **重命名与移动**：整个笔记库里指向它的 `[[双链]]`、`![[嵌入]]` 和 Markdown 链接一起更新，别名和标题锚点保留，合成一次 git 提交。
+- **历史版本**：在笔记的「历史」里查看以前的版本、与现在对比并恢复。恢复本身也是一次新的提交，恢复前的内容仍在历史里。
 - **知识图谱**：笔记之间的链接关系。
 - **AI 对话**：携带笔记上下文提问；有自由提问的对话会自动保存到 `Chats/`（`status: inbox`）。
 - **整理知识库**：点「沉淀到知识库」或侧边栏的「整理知识库」，AI 先制定计划，再逐篇撰写，生成可逐项勾选的差异预览；确认后写入并以 `ai: …` 提交到 git，对话标记为 `distilled`。所有 AI 操作都会读取笔记库根目录的 `AGENTS.md`（知识库约定）。
 - **版本与同步**：笔记库是 git 仓库时自动提交（默认延迟 60 秒），可同步到 GitHub 等远端，使用应用生成的部署密钥。
 - **外部接入**：本机 REST API、OpenAPI 文档、MCP（HTTP 与 stdio）；集成 [Magpie](https://github.com/yetone/magpie) 网关。
 - **可选的无界面模式**：`marginalia serve` 以浏览器 + 密码登录的方式提供同一套界面和 API。
+
+## 笔记的安全
+
+- 覆盖、移动或删除一篇笔记之前，如果磁盘上的内容还不在 git 历史里（例如刚在 Obsidian 里改过），会先把它提交一次（`web: keep …`）。界面、AI、REST API 和 MCP 的修改都是这样。
+- 笔记开着时在别处被修改：没有未保存的文字就自动载入新内容；有的话会提示冲突，由你对比后选择，不会直接覆盖。
+- 文件先写到临时文件再替换，写到一半崩溃或断电不会留下半篇笔记。同步遇到冲突时会撤回这次同步，两边的内容都不变。
+- 这些保护依赖 git：笔记库没有启用 git 自动提交，或文件被 `.gitignore` 排除时，被覆盖和删除的内容无法找回。
 
 ## 安装与构建
 
@@ -122,6 +132,8 @@ curl -s -X PUT "$MARGINALIA_URL/api/note" -H "Authorization: Bearer $MARGINALIA_
   -H 'Content-Type: application/json' -d '{"path": "Inbox/来自脚本.md", "content": "# 改过了\n", "base_etag": "<etag>"}'
 ```
 
+`GET /api/history?path=…` 列出一篇笔记的历史版本（`limit` 默认 50，最多 1000），`GET /api/history/version?path=…&rev=…` 读取其中一个，`POST /api/history/restore`（`{"path", "rev", "base_etag"}`）恢复它。
+
 通过 API 的修改与界面中的修改一样，会在提交延迟（默认 60 秒，「设置 → Git」可调）后自动提交到笔记库的 git。
 
 ## MCP
@@ -189,6 +201,19 @@ NOTES_DIR=/path/to/notes NOTES_DATA_DIR=/path/to/data marginalia serve --addr 0.
 | `NOTES_FORWARDED_ALLOW_IPS` | 可信的反向代理（逗号分隔的 IP 或 CIDR，`*` 表示任何来源，空值表示不信任任何代理）；只有来自它们的请求才采用 `X-Forwarded-For`（登录限速按客户端地址计数）和 `X-Forwarded-Proto`（Origin 校验）。服务器模式默认 `127.0.0.1,::1`，桌面 App 默认不信任任何代理 |
 
 这些环境变量对桌面版同样生效，并会覆盖 `settings.json` 中对应的值。未登录的请求（登录、静态页面等）请求体最多 64 KB、须在 30 秒内发完，登录请求最多 8 KB，并在读取请求体之前先检查登录限速。
+
+## 1.0 的稳定性承诺
+
+从 1.0 起，下面这些在所有 1.x 版本里保持兼容，升级后已有的笔记、设置、脚本和 Agent 配置照常可用：
+
+| 范围 | 承诺 |
+| --- | --- |
+| 笔记库格式 | 笔记是普通的 Markdown 文件，与 Obsidian 兼容，不用任何私有格式或数据库；`Chats/` 对话记录的格式，以及 `AGENTS.md`、`copilot/copilot-custom-prompts/`（自定义提示词）、附件目录的位置和含义不变。以后不用 Marginalia，文件夹也能直接使用 |
+| 设置 | `settings.json` 里已有的字段、`NOTES_*` 环境变量、数据目录的位置和文件继续有效；新增的设置都有默认值 |
+| REST API | 已有的路径、参数、返回字段、状态码含义和鉴权方式不变，默认端口仍是 8190；以 `/api/openapi.json` 为准 |
+| MCP | 已有工具的名称、参数和含义不变，HTTP 与 stdio 两种接入方式都保留 |
+
+1.x 只会增加新的接口、可选参数、返回字段、工具和设置，客户端应当忽略不认识的字段。确实需要不兼容的改动时，会放到 2.0，并在[更新日志](CHANGELOG.md)里写明怎么迁移。唯一的例外是安全问题：如果必须收紧某个行为才能修复，会在更新日志里单独说明。界面、`/api/app/*`（应用窗口自用）、AI 的提示词和给人看的提示文字不在承诺范围内。
 
 ## 开发与测试
 
