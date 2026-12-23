@@ -42,6 +42,7 @@ func (a *app) menuTemplate() []*mygo.MenuItem {
 
 	file := []*mygo.MenuItem{
 		command("新建笔记", "CmdOrCtrl+N", CommandNewNote),
+		command("快速打开…", "CmdOrCtrl+P", CommandQuickOpen),
 		command("打开笔记库…", "CmdOrCtrl+O", CommandOpenVault),
 		sep(),
 		command("在 "+fileManager()+" 中显示", "", CommandRevealVault),

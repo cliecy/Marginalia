@@ -349,6 +349,7 @@ func (s *Server) registerRoutes() {
 	s.handle("POST", "/api/git/sync", user, vault, doc, s.gitSync)
 	s.handle("GET", "/api/history", user, vault, doc, s.history)
 	s.handle("GET", "/api/history/version", user, vault, doc, s.historyVersion)
+	s.handle("POST", "/api/history/restore", user, vault, doc, s.restoreVersion)
 
 	// AI
 	s.handle("GET", "/api/ai/models", user, novault, doc, s.models)

@@ -258,7 +258,7 @@
         "tags": ["notes"],
         "operationId": "move",
         "summary": "移动或重命名",
-        "description": "移动或重命名一个文件或文件夹，并（默认）改写其他笔记里指向被移动笔记的 `[[双链]]`。",
+        "description": "移动或重命名一个文件或文件夹，并（默认）改写因此会失效的链接：指向它的 `[[双链]]`、嵌入和 Markdown 链接，以及它自己的相对链接。代码块里的内容不改。所有改动是一次提交。",
         "requestBody": {
           "required": true,
           "content": {
@@ -269,7 +269,7 @@
                 "properties": {
                   "path": { "type": "string", "description": "原路径" },
                   "to": { "type": "string", "description": "新路径" },
-                  "update_links": { "type": "boolean", "default": true, "description": "同时更新指向它的双链" }
+                  "update_links": { "type": "boolean", "default": true, "description": "同时更新链接" }
                 }
               }
             }
@@ -467,8 +467,11 @@
         "tags": ["git"],
         "operationId": "history",
         "summary": "笔记历史",
-        "description": "一篇笔记最近的 50 次提交（跟随重命名）。",
-        "parameters": [{ "$ref": "#/components/parameters/Path" }],
+        "description": "一篇笔记最近的提交（跟随重命名），默认 50 次。",
+        "parameters": [
+          { "$ref": "#/components/parameters/Path" },
+          { "name": "limit", "in": "query", "description": "最多返回多少次提交", "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 50 } }
+        ],
         "responses": {
           "200": {
             "description": "提交列表，最新的在前",
@@ -505,6 +508,38 @@
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "404": { "$ref": "#/components/responses/NotFound" },
           "409": { "$ref": "#/components/responses/NoVault" },
+          "422": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/history/restore": {
+      "post": {
+        "tags": ["git"],
+        "operationId": "historyRestore",
+        "summary": "恢复历史版本",
+        "description": "把笔记恢复成某次提交时的内容。恢复前的内容会先提交到 git，恢复本身也是一次新的提交，所以恢复也能撤回。笔记库没有启用 git 自动提交时返回 409。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["path", "rev"],
+                "properties": {
+                  "path": { "type": "string", "description": "笔记路径" },
+                  "rev": { "type": "string", "description": "提交的 SHA（或至少 7 位的前缀）" },
+                  "base_etag": { "type": ["string", "null"], "description": "读取时的 etag；笔记在此期间被改过则返回 409" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "已恢复", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WriteResult" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
           "422": { "$ref": "#/components/responses/ValidationError" }
         }
       }
@@ -633,7 +668,7 @@
         "tags": ["ai"],
         "operationId": "aiApply",
         "summary": "应用修改建议",
-        "description": "按顺序执行 Agent 给出的修改（新建、更新、移动、删除），把作为素材的对话标记为已整理，并作为一次 `ai: …` 提交写入 git。任何一篇在生成后被改过时整体拒绝（400），不写入任何内容。",
+        "description": "执行 Agent 给出的修改（新建、更新、移动、删除；带 etag 的更新先执行，其余按顺序），把作为素材的对话标记为已整理，并作为一次 `ai: …` 提交写入 git。任何一篇在生成后被改过时整体拒绝（400），不写入任何内容。",
         "requestBody": {
           "required": true,
           "content": {
@@ -964,7 +999,7 @@
         "required": ["path", "updated_links_in"],
         "properties": {
           "path": { "type": "string", "description": "新路径" },
-          "updated_links_in": { "type": "array", "items": { "type": "string" }, "description": "改写了双链的笔记" }
+          "updated_links_in": { "type": "array", "items": { "type": "string" }, "description": "改写了链接的其他笔记" }
         }
       },
       "SearchHit": {
@@ -1116,7 +1151,7 @@
           "path": { "type": "string" },
           "reason": { "type": "string" },
           "before": { "type": "string", "description": "生成建议时的原内容（仅供展示）" },
-          "base_etag": { "type": ["string", "null"], "description": "生成建议时的 etag；应用前会核对" },
+          "base_etag": { "type": ["string", "null"], "description": "生成建议时的 etag；应用前会核对。create 传空字符串表示该路径必须还不存在，不传则覆盖" },
           "to": { "type": "string", "description": "仅 move：新路径" },
           "after": { "type": "string", "description": "仅 create / update：完整的新内容" }
         }

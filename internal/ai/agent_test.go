@@ -371,3 +371,26 @@ func TestExtractJSONValues(t *testing.T) {
 		}
 	}
 }
+
+// A note the writer could only see the start of must not be rewritten: the
+// rest would be lost.
+func TestAgentSkipsNotesTooLongToRewrite(t *testing.T) {
+	v := agentVault(t)
+	if _, err := v.WriteNote("Knowledge/b.md", "# B\n"+strings.Repeat("长", focusNoteLimit)+"\n尾巴\n", nil); err != nil {
+		t.Fatal(err)
+	}
+	payloads, err := runAgent(t, planServer(t, e2ePlan).client("k"), v, AgentRequest{Task: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(payloads, "\n")
+	if strings.Contains(all, `"op":"update"`) {
+		t.Errorf("a clipped note was rewritten:\n%.500s", all)
+	}
+	if !strings.Contains(all, "Knowledge/b.md 太长") {
+		t.Error("the skipped note was not reported")
+	}
+	if !strings.Contains(all, `"op":"create"`) {
+		t.Error("the other operations were dropped too")
+	}
+}

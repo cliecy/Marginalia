@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app/AppContext.jsx";
 import { api } from "../lib/api.js";
 import { outline } from "../lib/markdown.js";
-import { formatDateTime, noteTitle, parentFolder, timeAgo } from "../app/format.js";
+import { commitTitle, formatDateTime, noteTitle, parentFolder, timeAgo } from "../app/format.js";
 import Button, { IconButton } from "../ui/Button.jsx";
 import EmptyState from "../ui/EmptyState.jsx";
 import Icon from "../ui/Icon.jsx";
@@ -146,29 +146,28 @@ function commitDelayText(seconds) {
   return `编辑约 ${Math.round(value / 60)} 分钟后会自动提交到 git`;
 }
 
+const HISTORY_PAGE = 50;
+const HISTORY_MAX = 1000; // the most the server lists
+
 function History({ path, content, refreshKey, onRestore }) {
   const ctx = useApp();
   const [state, setState] = useState({ list: null, error: null });
   const [version, setVersion] = useState(null);
   const [opening, setOpening] = useState(null);
+  const [limit, setLimit] = useState(HISTORY_PAGE);
   const seq = useRef(0);
-
-  useEffect(() => {
-    setVersion(null);
-    setOpening(null);
-  }, [path]);
 
   useEffect(() => {
     let live = true;
     setState((s) => ({ list: s.list, error: null }));
     api
-      .history(path)
+      .history(path, limit)
       .then((r) => live && setState({ list: r.history || [], error: null }))
       .catch((err) => live && setState({ list: [], error: err.message }));
     return () => {
       live = false;
     };
-  }, [path, refreshKey]);
+  }, [path, refreshKey, limit]);
 
   const open = async (entry) => {
     const id = ++seq.current;
@@ -192,12 +191,12 @@ function History({ path, content, refreshKey, onRestore }) {
         <div className="history-bar">
           <IconButton icon="chevron-left" size="sm" label="返回历史列表" onClick={() => setVersion(null)} />
           <div className="history-bar-words">
-            <b>{version.entry.subject || "提交"}</b>
+            <b>{commitTitle(version.entry.subject)}</b>
             <span>
               {formatDateTime(version.entry.date)} · {version.entry.author}
             </span>
           </div>
-          <Button size="sm" variant="soft" icon="history" disabled={same} onClick={() => onRestore?.(version.content)}>
+          <Button size="sm" variant="soft" icon="history" disabled={same} onClick={() => onRestore?.(version.entry.rev, version.content)}>
             恢复
           </Button>
         </div>
@@ -247,16 +246,17 @@ function History({ path, content, refreshKey, onRestore }) {
       </EmptyState>
     );
   }
+  const more = state.list.length >= limit && limit < HISTORY_MAX;
   return (
     <>
-      <InfoHead title="历史版本" count={state.list.length} />
+      <InfoHead title="历史版本" count={more ? `${state.list.length}+` : state.list.length} />
       <ol className="history-list">
         {state.list.map((entry) => (
           <li key={entry.rev}>
             <button type="button" className="history-row" onClick={() => open(entry)} disabled={opening === entry.rev} title={`${formatDateTime(entry.date)} · ${entry.rev}`}>
               <i className="history-dot" aria-hidden="true" />
               <span className="history-words">
-                <span className="history-title">{entry.subject || "提交"}</span>
+                <span className="history-title">{commitTitle(entry.subject)}</span>
                 <span className="history-sub">
                   {timeAgo(entry.date)} · {entry.author}
                 </span>
@@ -266,6 +266,13 @@ function History({ path, content, refreshKey, onRestore }) {
           </li>
         ))}
       </ol>
+      {more && (
+        <div className="history-more">
+          <Button size="sm" variant="ghost" onClick={() => setLimit(Math.min(limit * 4, HISTORY_MAX))}>
+            更早的版本
+          </Button>
+        </div>
+      )}
     </>
   );
 }
@@ -282,7 +289,7 @@ function History({ path, content, refreshKey, onRestore }) {
  * @param {number} [props.refreshKey]    bump to reload backlinks / history
  * @param {(path: string) => void} [props.onOpen]
  * @param {(item: {id, text, level, line}) => void} [props.onHeading]
- * @param {(text: string) => void} [props.onRestore]
+ * @param {(rev: string, text: string) => void} [props.onRestore]
  */
 export default function InfoPanel({ tab, path, content, onHeading, onOpen, onRestore, refreshKey }) {
   if (!path) {
@@ -294,5 +301,5 @@ export default function InfoPanel({ tab, path, content, onHeading, onOpen, onRes
   }
   if (tab === "outline") return <Outline content={content} onHeading={onHeading} />;
   if (tab === "backlinks") return <Backlinks path={path} refreshKey={refreshKey} onOpen={onOpen} />;
-  return <History path={path} content={content} refreshKey={refreshKey} onRestore={onRestore} />;
+  return <History key={path} path={path} content={content} refreshKey={refreshKey} onRestore={onRestore} />;
 }

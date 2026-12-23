@@ -126,7 +126,7 @@ function subscribe(name, listener) {
 
 /**
  * Listens to native menu commands ("new-note", "open-vault", "settings",
- * "toggle-sidebar", "reveal-vault", "search"). Returns an unsubscribe function.
+ * "toggle-sidebar", "reveal-vault", "search", "quick-open"). Returns an unsubscribe function.
  */
 export const onMenu = (listener) => subscribe("menu", listener);
 

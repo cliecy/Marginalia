@@ -823,11 +823,11 @@
       "mutate": {},
       "touched": [
         "Knowledge/RL/PPO.md",
+        "index.md",
         "Knowledge/RL/GAE.md",
         "Inbox/idea.md",
         "Knowledge/Ideas/robot.md",
-        "Inbox/Long.md",
-        "index.md"
+        "Inbox/Long.md"
       ],
       "error": null,
       "files": {

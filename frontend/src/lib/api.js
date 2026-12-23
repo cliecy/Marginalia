@@ -105,15 +105,22 @@ export const api = {
   graph: (chats = false) => request("GET", `/api/graph?${q({ chats })}`),
 
   // git
-  history: (path) => request("GET", `/api/history?${q({ path })}`),
+  history: (path, limit = 50) => request("GET", `/api/history?${q({ path, limit })}`),
   version: (path, rev) => request("GET", `/api/history/version?${q({ path, rev })}`),
+  /** Puts a version back as a new commit; what it replaces is committed first. 409 when the note changed since base_etag. */
+  restore: (path, rev, base_etag) => request("POST", "/api/history/restore", { path, rev, base_etag }),
   gitStatus: () => request("GET", "/api/git/status"),
   gitSync: () => request("POST", "/api/git/sync"),
 
   // AI and chats
   models: () => request("GET", "/api/ai/models"),
   prompts: () => request("GET", "/api/ai/prompts"),
-  applyChangeset: (body) => request("POST", "/api/ai/apply", body),
+  /** A note proposed as new must still be new when it is applied: base_etag "" makes the server refuse to overwrite one. */
+  applyChangeset: (body) =>
+    request("POST", "/api/ai/apply", {
+      ...body,
+      operations: body.operations.map((op) => (op.op === "create" ? { ...op, base_etag: op.base_etag ?? "" } : op)),
+    }),
   chats: () => request("GET", "/api/chats"),
   loadChat: (path) => request("GET", `/api/chats/load?${q({ path })}`),
   saveChat: (body) => request("PUT", "/api/chats", body),

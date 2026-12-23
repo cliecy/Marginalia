@@ -212,6 +212,14 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 		if proposal == nil {
 			continue
 		}
+		if proposal.Op == OpUpdate && pystr.Len(proposal.Before) > focusNoteLimit {
+			// The writer would see a clipped note and drop the rest of it.
+			status := fmt.Sprintf("（%d/%d）%s 太长，AI 看不到全文，已跳过，请手动修改", index+1, len(operations), proposal.Path)
+			if err := emit(Event{Kind: EventStatus, Message: status}); err != nil {
+				return err
+			}
+			continue
+		}
 		if proposal.Op == OpCreate || proposal.Op == OpUpdate {
 			status := fmt.Sprintf("（%d/%d）正在撰写 %s…", index+1, len(operations), proposal.Path)
 			if err := emit(Event{Kind: EventStatus, Message: status}); err != nil {

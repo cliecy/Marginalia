@@ -334,6 +334,7 @@ func (c *Core) build(s config.Settings, prev *state) *state {
 		} else {
 			st.vault = v
 			st.git = gitrepo.New(c.gitOptions(s, v))
+			v.SetKeeper(st.git.Preserve)
 		}
 	}
 	var git mcp.Git
@@ -353,6 +354,7 @@ func (c *Core) gitOptions(s config.Settings, v *vault.Vault) gitrepo.Options {
 		Enabled:     s.Git.Autocommit,
 		Delay:       time.Duration(s.Git.CommitDelaySeconds * float64(time.Second)),
 		SSHKey:      c.deployKey,
+		WorkTree:    v.Locker(),
 	}
 }
 

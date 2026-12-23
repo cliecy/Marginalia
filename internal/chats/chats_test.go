@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -317,5 +318,71 @@ func TestSetStatusErrors(t *testing.T) {
 	if _, err := SetStatus(v, "Chats/odd.md", StatusDistilled, []string{"A.md"}); err == nil ||
 		!strings.Contains(err.Error(), "distilled_into") {
 		t.Errorf("non-list distilled_into = %v", err)
+	}
+}
+
+// mark_chat_distilled takes any path. It must never cost a note its text.
+func TestSetStatusKeepsTheText(t *testing.T) {
+	files := map[string]string{
+		"Knowledge/note.md": "---\ntitle: T\n---\n\n# Heading\n\nnot a chat at all\n",
+		"Chats/edited.md":   "---\ntype: chat\n---\n\nmy own remark\n\n<!-- chat:user -->\n### 🧑 我\n\nhi\n",
+		"Chats/crlf.md":     "---\r\ntype: chat\r\n---\r\n\r\n<!-- chat:user -->\r\n### 🧑 我\r\n\r\nhi\r\n",
+		"plain.md":          "no frontmatter\n",
+		"Chats/broken.md":   "---\na: [1\n---\ntext\n",
+	}
+	v, err := vault.New(vaulttest.Strings(t, files))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rel, want := range map[string]string{
+		"Knowledge/note.md": "---\ntitle: T\nstatus: distilled\n---\n\n# Heading\n\nnot a chat at all\n",
+		"Chats/edited.md":   "---\ntype: chat\nstatus: distilled\n---\n\nmy own remark\n\n<!-- chat:user -->\n### 🧑 我\n\nhi\n",
+		"Chats/crlf.md":     "---\r\ntype: chat\r\nstatus: distilled\r\n---\r\n\r\n<!-- chat:user -->\r\n### 🧑 我\r\n\r\nhi\r\n",
+		"plain.md":          "---\nstatus: distilled\n---\n\nno frontmatter\n",
+		"Chats/broken.md":   files["Chats/broken.md"],
+	} {
+		_, err := SetStatus(v, rel, StatusDistilled, nil)
+		if broken := rel == "Chats/broken.md"; broken != errors.Is(err, vault.ErrInvalid) || !broken && err != nil {
+			t.Errorf("%s: err = %v", rel, err)
+		}
+		note, err := v.ReadNote(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if note.Content != want {
+			t.Errorf("%s =\n%q, want\n%q", rel, note.Content, want)
+		}
+	}
+	// Continuing a chat keeps what was written above its first message.
+	note, _ := v.ReadNote("Chats/edited.md")
+	if _, err := Save(v, "Chats/edited.md", "", "m", []Message{{RoleUser, "hi"}, {RoleAssistant, "hello"}}, &note.ETag); err != nil {
+		t.Fatal(err)
+	}
+	if note, _ = v.ReadNote("Chats/edited.md"); !strings.Contains(note.Content, "---\n\nmy own remark\n\n<!-- chat:user -->") || !strings.Contains(note.Content, "hello") {
+		t.Errorf("continued chat = %q", note.Content)
+	}
+}
+
+func TestSavingManyNewChatsAtOnceKeepsThemAll(t *testing.T) {
+	v, err := vault.New(vaulttest.Strings(t, map[string]string{"a.md": "a"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := clock
+	clock = func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) }
+	defer func() { clock = old }()
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := Save(v, "", "same title", "m", []Message{{RoleUser, "hi"}}, nil); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := len(List(v)); got != 12 {
+		t.Errorf("%d chats, want 12", got)
 	}
 }

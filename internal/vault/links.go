@@ -2,7 +2,6 @@ package vault
 
 import (
 	"path"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -121,16 +120,26 @@ func (ix *Index) Notes() []string {
 // relative to the source's folder, and finally any file whose name (or note
 // stem) matches, preferring the shallowest path. Targets are URL-unquoted
 // first. It returns "" when nothing matches.
+//
+// Inside a table Obsidian writes [[note\|alias]]; the backslash that this
+// leaves at the end of the target is not part of it.
 func (ix *Index) ResolveLink(target, source string) string {
-	target = pystr.Strip(target)
+	resolved, _ := ix.resolve(target, source)
+	return resolved
+}
+
+// resolve is ResolveLink that also reports whether only the file's name
+// matched, not the path as written.
+func (ix *Index) resolve(target, source string) (resolved string, byName bool) {
+	target = pystr.Strip(strings.TrimSuffix(target, `\`))
 	if target == "" {
-		return ""
+		return "", false
 	}
 	target = unquote(target)
 	sourceDir := path.Dir(source)
 	for _, candidate := range []string{target, target + ".md"} {
 		if ix.files[candidate] {
-			return candidate
+			return candidate, false
 		}
 		var relative string
 		if strings.HasPrefix(candidate, "/") {
@@ -139,13 +148,13 @@ func (ix *Index) ResolveLink(target, source string) string {
 			relative = path.Clean(sourceDir + "/" + candidate)
 		}
 		if ix.files[relative] {
-			return relative
+			return relative, false
 		}
 	}
 	if matches := ix.byName[pystr.Lower(Name(target))]; len(matches) > 0 {
-		return matches[0]
+		return matches[0], true
 	}
-	return ""
+	return "", false
 }
 
 // LinksFrom returns the resolved targets of every wikilink in text, followed
@@ -214,146 +223,6 @@ func (v *Vault) Backlinks(rel string) ([]Backlink, error) {
 		}
 	}
 	return results, nil
-}
-
-// MoveResult reports a move: the new path and the notes whose wikilinks were
-// rewritten to follow it.
-type MoveResult struct {
-	Path           string   `json:"path"`
-	UpdatedLinksIn []string `json:"updated_links_in"`
-}
-
-// Move renames a file or folder. Missing sources yield NotFound("file not
-// found") and existing destinations Conflict("destination already exists").
-//
-// When updateLinks is set and a file is moved, every wikilink that resolved
-// to the old path is rewritten to the shortest unambiguous form of the new
-// one ("[[Bee]]", or the full path without ".md" when the name is not
-// unique), keeping embeds, headings and aliases. Notes are rewritten
-// byte-for-byte apart from the links, so CRLF line endings survive. Markdown
-// links are not rewritten (same as the Python backend).
-func (v *Vault) Move(src, dst string, updateLinks bool) (*MoveResult, error) {
-	source, err := v.Resolve(src)
-	if err != nil {
-		return nil, err
-	}
-	destination, err := v.Resolve(dst)
-	if err != nil {
-		return nil, err
-	}
-	if !v.exists(source) {
-		return nil, NotFound("file not found")
-	}
-	if v.exists(destination) {
-		return nil, Conflict("destination already exists")
-	}
-	oldRel, err := v.Rel(source)
-	if err != nil {
-		return nil, err
-	}
-	newRel, err := v.Clean(dst)
-	if err != nil {
-		return nil, err
-	}
-	if source == v.root {
-		return nil, Invalid("cannot move the vault root")
-	}
-	if strings.HasPrefix(destination, source+string(filepath.Separator)) {
-		return nil, Invalid("cannot move a folder into itself")
-	}
-	touched := []string{}
-	if updateLinks && v.isFile(source) {
-		ix := v.Index()
-		touched, err = v.rewriteLinks(ix, oldRel, newRel)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := v.mkdirAll(filepath.Dir(destination), 0o777); err != nil {
-		return nil, err
-	}
-	if err := v.rename(source, destination); err != nil {
-		return nil, err
-	}
-	return &MoveResult{Path: newRel, UpdatedLinksIn: touched}, nil
-}
-
-// rewriteLinks points every wikilink resolving to oldRel at newRel and
-// returns the notes it changed.
-func (v *Vault) rewriteLinks(ix *Index, oldRel, newRel string) ([]string, error) {
-	renamed := make([]string, 0, len(ix.sorted))
-	for _, rel := range ix.sorted {
-		if rel != oldRel {
-			renamed = append(renamed, rel)
-		}
-	}
-	after := newIndex(append(renamed, newRel))
-	short := Name(newRel)
-	if IsNote(newRel) {
-		short = Stem(newRel)
-	}
-	replacement := short
-	if len(after.byName[pystr.Lower(short)]) != 1 {
-		replacement = newRel
-		if IsNote(newRel) {
-			replacement = newRel[:len(newRel)-3] // Python's new_rel[:-3], even for .markdown
-		}
-	}
-	touched := []string{}
-	for _, note := range ix.Notes() {
-		if note == oldRel {
-			continue
-		}
-		abs := filepath.Join(v.root, filepath.FromSlash(note))
-		data, err := v.readFile(abs)
-		if err != nil {
-			continue
-		}
-		// Decode without newline translation so CRLF files keep their endings.
-		text := pystr.Decode(data)
-		updated := replaceWikiLinks(text, func(m []string) string {
-			if ix.ResolveLink(m[2], note) != oldRel {
-				return m[0]
-			}
-			return m[1] + "[[" + replacement + m[3] + m[4] + "]]"
-		})
-		if updated == text {
-			continue
-		}
-		target, err := v.confine(realpath(abs))
-		if err != nil {
-			continue
-		}
-		if err := v.atomicWrite(target, []byte(updated)); err != nil {
-			return touched, err
-		}
-		touched = append(touched, note)
-	}
-	return touched, nil
-}
-
-// replaceWikiLinks is WIKILINK_RE.sub(fn, text); fn receives the match and
-// its groups ("" for groups that did not participate).
-func replaceWikiLinks(text string, fn func(groups []string) string) string {
-	matches := WikiLinkRE.FindAllStringSubmatchIndex(text, -1)
-	if len(matches) == 0 {
-		return text
-	}
-	var b strings.Builder
-	last := 0
-	for _, loc := range matches {
-		groups := make([]string, len(loc)/2)
-		for g := range groups {
-			if loc[2*g] >= 0 {
-				groups[g] = text[loc[2*g]:loc[2*g+1]]
-			}
-		}
-		b.WriteString(text[last:loc[0]])
-		b.WriteString(fn(groups))
-		last = loc[1]
-	}
-	b.WriteString(text[last:])
-	return b.String()
 }
 
 // unquote is urllib.parse.unquote: %XX escapes inside runs of ASCII text are

@@ -190,6 +190,7 @@ func TestMenuTemplate(t *testing.T) {
 		CommandSettings:      "CmdOrCtrl+,",
 		CommandToggleSidebar: `CmdOrCtrl+\`,
 		CommandSearch:        "CmdOrCtrl+K",
+		CommandQuickOpen:     "CmdOrCtrl+P",
 		CommandRevealVault:   "",
 	}
 	if runtime.GOOS == "darwin" {

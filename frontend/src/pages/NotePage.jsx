@@ -66,6 +66,9 @@ const clampWidth = (w, [min, max]) => Math.round(Math.min(max, Math.max(min, Num
 const toLF = (text) => String(text ?? "").replace(/\r\n/g, "\n");
 const eolOf = (text) => (/\r\n/.test(text ?? "") ? "\r\n" : "\n");
 
+/** How often the open note is compared with the disk. */
+const OUTSIDE_CHECK_MS = 10000;
+
 const DISTILL_TASK =
   "把这次对话中有长期价值的知识沉淀到知识库：提炼成原子化的主题笔记（已有相关笔记则合并更新），用 [[双链]] 连接相关概念，在 frontmatter 的 sources 中引用这次对话，并更新知识地图。";
 
@@ -124,6 +127,7 @@ export default function NotePage({ active }) {
   const [aiMounted, setAiMounted] = useState(false);
   const [presenting, setPresenting] = useState(false);
   const [confirmDiff, setConfirmDiff] = useState(null);
+  const [restoring, setRestoring] = useState(null); // {path, rev, before, after}
   const [conflictDiff, setConflictDiff] = useState(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
@@ -449,11 +453,19 @@ export default function NotePage({ active }) {
     load(target, route.state);
   }, [active, route, load, setMode, narrowTree]);
 
-  const reloadFromDisk = useCallback(async () => {
+  /**
+   * Shows the note as it is on disk now. Text typed or saved meanwhile wins,
+   * unless the user chose the disk version (force).
+   */
+  const reloadFromDisk = useCallback(async ({ force = false } = {}) => {
     const current = latest.current.path;
-    if (!current || !TEXT_EXT.test(current)) return;
+    const before = saved.current;
+    const unedited = () =>
+      saved.current === before && before.path === current && statusRef.current === "saved" && pendingSaves.current === 0 && latest.current.content === before.content;
+    if (!current || !TEXT_EXT.test(current) || (!force && !unedited())) return;
     const note = await api.note(current);
     if (latest.current.path !== current) return;
+    if (!force && (!unedited() || note.etag === before.etag)) return;
     const text = toLF(note.content);
     saved.current = { path: current, content: text, etag: note.etag, eol: eolOf(note.content) };
     setContent(text);
@@ -467,10 +479,24 @@ export default function NotePage({ active }) {
         setRefreshKey((k) => k + 1);
         const current = latest.current.path;
         if (!current || !paths.includes(current)) return;
-        if (latest.current.content === saved.current.content) reloadFromDisk().catch(() => {});
+        reloadFromDisk().catch(() => {});
       }),
     [ctx.events, reloadFromDisk],
   );
+
+  // Edits made elsewhere (Obsidian, an agent) show up by themselves while the
+  // note has no unsaved text; otherwise the next save reports the conflict.
+  useEffect(() => {
+    if (!active) return undefined;
+    const check = () => document.visibilityState === "visible" && reloadFromDisk().catch(() => {});
+    check();
+    const timer = setInterval(check, OUTSIDE_CHECK_MS);
+    window.addEventListener("focus", check);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, [active, reloadFromDisk]);
 
   // Requests from other pages: show the inspector on a tab.
   useEffect(() => {
@@ -594,7 +620,23 @@ export default function NotePage({ active }) {
   const resolveConflict = async (keepMine) => {
     setConflictDiff(null);
     if (keepMine) await save(true);
-    else await reloadFromDisk().catch((err) => toast.err(err.message));
+    else await reloadFromDisk({ force: true }).catch((err) => toast.err(err.message));
+  };
+
+  /** Puts an earlier version back; the server commits the current text first. */
+  const restoreVersion = async ({ path: target, rev }) => {
+    setRestoring(null);
+    if (!(await save())) return toast.err("当前笔记没能保存，先处理保存失败再恢复");
+    if (latest.current.path !== target) return;
+    try {
+      await api.restore(target, rev, saved.current.etag);
+      await reloadFromDisk();
+      ctx.events.emit("note:saved", { path: target });
+      setRefreshKey((k) => k + 1);
+      toast.ok("已恢复");
+    } catch (err) {
+      toast.err(`恢复失败：${err.message}`);
+    }
   };
 
   const switchMode = (next) => {
@@ -747,7 +789,7 @@ export default function NotePage({ active }) {
                 refreshKey={refreshKey + (status === "saved" ? 1 : 0)}
                 onOpen={openPath}
                 onHeading={(item) => (mode === "read" ? preview.current?.scrollToHeading(item.id) : editor.current?.gotoLine(item.line))}
-                onRestore={(text) => setConfirmDiff({ before: latest.current.content, after: toLF(text) })}
+                onRestore={(rev, text) => setRestoring({ path, rev, before: latest.current.content, after: toLF(text) })}
               />
             </div>
           )}
@@ -797,6 +839,23 @@ export default function NotePage({ active }) {
         }
       >
         {confirmDiff && <DiffView before={confirmDiff.before} after={confirmDiff.after} />}
+      </Dialog>
+
+      <Dialog
+        open={!!restoring}
+        onClose={() => setRestoring(null)}
+        title="恢复这个版本"
+        icon="history"
+        width={760}
+        footerNote="现在的内容也会留在「历史」里，随时可以换回来。"
+        footer={
+          <>
+            <Button onClick={() => setRestoring(null)}>取消</Button>
+            <Button variant="primary" onClick={() => restoreVersion(restoring)}>恢复</Button>
+          </>
+        }
+      >
+        {restoring && <DiffView before={restoring.before} after={restoring.after} />}
       </Dialog>
 
       <Dialog

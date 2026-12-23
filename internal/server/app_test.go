@@ -329,8 +329,9 @@ func TestServeShutsDownGracefullyAndFlushesGit(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("PUT status %d", resp.StatusCode)
 	}
-	if n := strings.TrimSpace(gitCmd(t, f.notes, "rev-list", "--all", "--count")); n != "0" {
-		t.Fatalf("committed before the debounce delay (%s commits)", n)
+	// Only what the edit replaced is committed so far: it was not in the history yet.
+	if log := strings.TrimSpace(gitCmd(t, f.notes, "log", "--format=%s")); log != "web: keep A.md" {
+		t.Fatalf("log before the debounce delay = %q", log)
 	}
 
 	cancel()

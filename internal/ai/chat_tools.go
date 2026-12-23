@@ -794,6 +794,10 @@ func (w *chatWorkspace) writeNote(args map[string]any) (string, error) {
 			}
 			return "内容与原笔记相同，无需修改", nil
 		}
+		if pystr.Len(note.Content) > focusNoteLimit {
+			// read_note showed only the start: a rewrite would drop the rest.
+			return "", fmt.Errorf("%s 太长，read_note 只能读到开头，整篇重写会丢掉后面的内容，请改用 edit_note 局部修改", clean)
+		}
 		opKind = OpUpdate
 		before = note.Content
 		etag := note.ETag

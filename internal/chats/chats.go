@@ -112,6 +112,10 @@ var (
 // Render writes meta and messages in the chat file format. Messages with a
 // role other than user/assistant are skipped and contents are trimmed.
 func Render(meta *knowledge.Meta, messages []Message) (string, error) {
+	return knowledge.JoinFrontmatter(meta, renderMessages(messages))
+}
+
+func renderMessages(messages []Message) string {
 	var parts []string
 	for _, msg := range messages {
 		heading, ok := headings[msg.Role]
@@ -121,7 +125,20 @@ func Render(meta *knowledge.Meta, messages []Message) (string, error) {
 		content := pystr.Strip(msg.Content)
 		parts = append(parts, fmt.Sprintf("<!-- chat:%s -->\n%s\n\n%s\n", msg.Role, heading, content))
 	}
-	return knowledge.JoinFrontmatter(meta, strings.Join(parts, "\n"))
+	return strings.Join(parts, "\n")
+}
+
+// preamble is what somebody wrote above a chat's first message, which is not
+// part of any message, or "".
+func preamble(text string) string {
+	_, body := knowledge.SplitFrontmatter(text)
+	if m := markerRE.FindStringIndex(body); m != nil {
+		body = body[:m[0]]
+	}
+	if body = pystr.Strip(body); body == "" {
+		return ""
+	}
+	return body + "\n\n"
 }
 
 // Parse splits a chat file into its frontmatter and messages. The returned
@@ -218,11 +235,14 @@ func Save(v *vault.Vault, rel, title, model string, messages []Message, baseETag
 	now := clock()
 	stamp := now.Format("2006-01-02T15:04:05-07:00")
 	old := pyyaml.NewMap()
-	if rel != "" {
+	above := ""
+	isNew := rel == ""
+	if !isNew {
 		note, err := v.ReadNote(rel)
 		switch {
 		case err == nil:
 			old, _ = Parse(note.Content)
+			above = preamble(note.Content)
 		case !errors.Is(err, vault.ErrNotFound):
 			return nil, err
 		}
@@ -231,7 +251,8 @@ func Save(v *vault.Vault, rel, title, model string, messages []Message, baseETag
 		if rel, err = newChatPath(v, now, title); err != nil {
 			return nil, err
 		}
-		baseETag = nil
+		mustBeNew := ""
+		baseETag = &mustBeNew
 	}
 	if !strings.HasPrefix(rel, knowledge.ChatsDir+"/") {
 		return nil, vault.Invalid("chats must live in the Chats folder")
@@ -250,11 +271,14 @@ func Save(v *vault.Vault, rel, title, model string, messages []Message, baseETag
 		meta.Set(key, value)
 		return true
 	})
-	text, err := Render(meta, messages)
+	text, err := knowledge.JoinFrontmatter(meta, above+renderMessages(messages))
 	if err != nil {
 		return nil, err
 	}
-	result, err := v.WriteNote(rel, text, baseETag)
+	result, err := v.SaveDraft(rel, text, baseETag)
+	if isNew && errors.Is(err, vault.ErrConflict) {
+		return Save(v, "", title, model, messages, nil) // another chat just took the name
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -305,14 +329,20 @@ func contains(list []string, s string) bool {
 
 // SetStatus sets the chat's status and, when distilledInto names notes,
 // appends "[[note]]" links (without .md) to its distilled_into list, skipping
-// ones already present. The write is guarded by the chat's current ETag. It
-// returns rel unchanged.
+// ones already present. Only the frontmatter changes: rel may be any note a
+// client names, so its text is kept as it is, and a note whose frontmatter
+// is not valid YAML is refused. The write is guarded by the chat's current
+// ETag. It returns rel unchanged.
 func SetStatus(v *vault.Vault, rel, status string, distilledInto []string) (string, error) {
 	note, err := v.ReadNote(rel)
 	if err != nil {
 		return "", err
 	}
-	meta, messages := Parse(note.Content)
+	content := strings.ReplaceAll(note.Content, "\r\n", "\n")
+	meta, body := knowledge.SplitFrontmatter(content)
+	if header := content[:len(content)-len(body)]; meta.Len() == 0 && strings.Trim(header, "- \t\n") != "" {
+		return "", vault.Invalid(rel + " 的 frontmatter 不是有效的 YAML，没有修改")
+	}
 	meta.Set("status", status)
 	if len(distilledInto) > 0 {
 		existing, err := iterStrings(pyyaml.Or(meta.Value("distilled_into"), []any{}))
@@ -337,9 +367,12 @@ func SetStatus(v *vault.Vault, rel, status string, distilledInto []string) (stri
 		}
 		meta.Set("distilled_into", list)
 	}
-	text, err := Render(meta, messages)
+	text, err := knowledge.JoinFrontmatter(meta, body)
 	if err != nil {
 		return "", err
+	}
+	if strings.Contains(note.Content, "\r\n") {
+		text = strings.ReplaceAll(text, "\n", "\r\n")
 	}
 	etag := note.ETag
 	if _, err := v.WriteNote(rel, text, &etag); err != nil {

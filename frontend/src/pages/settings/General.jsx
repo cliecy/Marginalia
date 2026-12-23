@@ -11,6 +11,7 @@ const THEMES = [
 
 /** Shortcuts worth knowing; the desktop menu owns some of them. */
 const SHORTCUTS = [
+  { keys: "Mod+P", label: "快速打开", sub: "输入笔记名的一部分，回车打开" },
   { keys: "Mod+K", label: "搜索笔记", sub: "聚焦文件树的搜索框；回车做全文搜索" },
   { keys: "Mod+N", label: "新建笔记", sub: "放在当前笔记所在的文件夹", desktop: true },
   { keys: "Mod+S", label: "立即保存", sub: "平时停笔一秒多就会自动保存" },

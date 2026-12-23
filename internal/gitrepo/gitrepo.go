@@ -5,6 +5,7 @@
 package gitrepo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,8 +38,8 @@ var ErrInvalidRevision = errors.New("invalid revision")
 const (
 	defaultTimeout = 30 * time.Second
 	networkTimeout = 120 * time.Second
-	// syncRetryDelay is how long a flush waits when a sync is running.
-	syncRetryDelay = 5 * time.Second
+	// commitRetryDelay is how long a failed commit waits for its second try.
+	commitRetryDelay = 5 * time.Second
 )
 
 // Options configures a Repo.
@@ -49,6 +50,11 @@ type Options struct {
 	Enabled     bool          // auto-commit and sync; also requires Root/.git
 	Delay       time.Duration // debounce delay of Record
 	SSHKey      string        // private key for ssh remotes ("" = ssh defaults)
+	// WorkTree is locked while a sync rewrites files in the work tree, so
+	// that nothing else writes notes at that moment (vault.Vault.Locker).
+	// Only New reads it. A holder of this lock may call Record, Flush and
+	// Preserve: Repo always takes it before its own locks.
+	WorkTree sync.Locker
 }
 
 // Repo is the vault's git repository. All methods are safe for concurrent
@@ -64,16 +70,23 @@ type Repo struct {
 	configMu sync.Mutex // guards hooksDir creation during Reconfigure
 	hooksDir string     // private empty directory; repository hooks never run
 
-	mu       sync.Mutex        // guards pending, retried, timer, syncing, lastSync
+	workTree sync.Locker // see Options.WorkTree; never nil
+
+	mu       sync.Mutex        // guards pending, retried, timer, lastSync
 	pending  map[string]string // path -> commit message
 	retried  map[string]bool   // paths re-queued once after a failed commit
 	timer    *time.Timer
-	syncing  bool
 	lastSync *SyncResult
 
 	syncMu sync.Mutex // held for the whole of Sync
-	workMu sync.Mutex // serialises commits and the sync's git operations
+	workMu sync.Mutex // serialises commits and the sync's rebase
 }
+
+// noLock is the WorkTree lock of a Repo that was given none.
+type noLock struct{}
+
+func (noLock) Lock()   {}
+func (noLock) Unlock() {}
 
 // repoConfig is the part of a Repo that Reconfigure replaces.
 type repoConfig struct {
@@ -82,13 +95,17 @@ type repoConfig struct {
 	env        []string
 	hooksPath  string
 	filterArgs []string
+	ignoreCase bool // the disk does not tell Note.md from note.md
 }
 
 // New returns the repository at opts.Root. It is enabled only when
 // opts.Enabled is set and Root/.git exists; a disabled Repo ignores Record,
 // reports {"enabled": false} and refuses Sync.
 func New(opts Options) *Repo {
-	r := &Repo{root: opts.Root, pending: map[string]string{}, retried: map[string]bool{}}
+	r := &Repo{root: opts.Root, workTree: opts.WorkTree, pending: map[string]string{}, retried: map[string]bool{}}
+	if r.workTree == nil {
+		r.workTree = noLock{}
+	}
 	r.cfg.Store(r.newConfig(opts))
 	return r
 }
@@ -122,7 +139,8 @@ func (r *Repo) newConfig(opts Options) *repoConfig {
 		slog.Error("cannot inspect git filters", "err", err)
 		enabled = false // fail closed rather than run repository commands
 	}
-	return &repoConfig{enabled: enabled, delay: opts.Delay, env: env, hooksPath: r.hooksDir, filterArgs: filterArgs}
+	return &repoConfig{enabled: enabled, delay: opts.Delay, env: env, hooksPath: r.hooksDir, filterArgs: filterArgs,
+		ignoreCase: enabled && ignoresCase(r.root, env)}
 }
 
 // gitFilterArgs returns command-line overrides for every filter named by the
@@ -169,6 +187,16 @@ func gitFilterArgs(root string, env []string, hooksPath string) ([]string, error
 		overrides = append(overrides, "-c", "filter."+name+".required=false")
 	}
 	return overrides, nil
+}
+
+// ignoresCase reads core.ignorecase, which git init sets to match the disk.
+func ignoresCase(root string, env []string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "config", "--type=bool", "core.ignorecase")
+	cmd.Dir, cmd.Env = root, env
+	out, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
 
 // Reconfigure applies new options (opts.Root is ignored) to the running
@@ -231,6 +259,17 @@ func (r *Repo) run(check bool, timeout time.Duration, args ...string) (string, e
 
 // runInput is run with stdin.
 func (r *Repo) runInput(stdin string, check bool, timeout time.Duration, args ...string) (string, error) {
+	out, err := r.runRaw(stdin, check, timeout, args...)
+	return pystr.ReadText(out), err
+}
+
+// literal makes git take path arguments as names, not as patterns: a note
+// called "a[1].md" must not also match "a1.md", and one called ":x.md" must
+// not make git refuse the whole command.
+const literal = "--literal-pathspecs"
+
+// runRaw is runInput returning stdout's bytes unchanged.
+func (r *Repo) runRaw(stdin string, check bool, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cfg := r.cfg.Load()
@@ -243,14 +282,15 @@ func (r *Repo) runInput(stdin string, check bool, timeout time.Duration, args ..
 		cmd.Stdin = strings.NewReader(stdin)
 	}
 	cmd.WaitDelay = 2 * time.Second
-	var stdout, stderr strings.Builder
+	var stdout bytes.Buffer
+	var stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	if ctx.Err() == context.DeadlineExceeded {
-		return "", fmt.Errorf("Command '%s' timed out after %s seconds", strings.Join(append([]string{"git"}, full...), " "),
+		return nil, fmt.Errorf("Command '%s' timed out after %s seconds", strings.Join(append([]string{"git"}, full...), " "),
 			strconv.FormatFloat(timeout.Seconds(), 'f', -1, 64))
 	}
-	out := pystr.ReadText([]byte(stdout.String()))
+	out := stdout.Bytes()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) {
@@ -259,7 +299,11 @@ func (r *Repo) runInput(stdin string, check bool, timeout time.Duration, args ..
 		if check {
 			msg := pystr.Strip(pystr.ReadText([]byte(stderr.String())))
 			if msg == "" {
-				msg = fmt.Sprintf("git %s failed", args[0])
+				name := args[0]
+				if name == literal {
+					name = args[1]
+				}
+				msg = fmt.Sprintf("git %s failed", name)
 			}
 			return out, &gitError{msg}
 		}
@@ -298,18 +342,11 @@ func (r *Repo) Record(paths []string, message string, immediate bool) {
 
 // Flush commits the queued paths now. The subject is the shared message, or
 // "web: update N files" when they differ; the body lists the paths. While a
-// sync is rebasing, the flush is postponed by five seconds instead.
+// sync is rebasing (never while it talks to the remote), Flush waits for it.
 // Failures are logged and never lose the files themselves; the paths of a
 // failed commit are queued again once and retried five seconds later.
 func (r *Repo) Flush() {
 	r.mu.Lock()
-	if r.syncing {
-		if len(r.pending) > 0 && r.timer == nil {
-			r.timer = time.AfterFunc(syncRetryDelay, r.Flush)
-		}
-		r.mu.Unlock()
-		return
-	}
 	pending := r.pending
 	r.pending = map[string]string{}
 	if r.timer != nil {
@@ -348,7 +385,7 @@ func (r *Repo) settle(batch map[string]string, err error) {
 		}
 	}
 	if requeued && r.timer == nil {
-		r.timer = time.AfterFunc(syncRetryDelay, r.Flush)
+		r.timer = time.AfterFunc(commitRetryDelay, r.Flush)
 	}
 }
 
@@ -383,23 +420,158 @@ func (r *Repo) commit(pending map[string]string) error {
 		if err != nil || len(keep) == 0 {
 			return err
 		}
-		if _, err := r.run(true, defaultTimeout, append([]string{"add", "-A", "--"}, keep...)...); err != nil {
+		keep, recased, err := r.followCase(keep)
+		if err != nil {
 			return err
 		}
-		staged, err := r.run(true, defaultTimeout, append([]string{"diff", "--cached", "--name-only", "--"}, keep...)...)
+		if _, err := r.run(true, defaultTimeout, append([]string{literal, "add", "-A", "--"}, keep...)...); err != nil {
+			return err
+		}
+		staged, err := r.run(true, defaultTimeout, append([]string{literal, "diff", "--cached", "--name-only", "--"}, keep...)...)
 		if err != nil {
 			return err
 		}
 		if pystr.Strip(staged) == "" {
 			return nil
 		}
-		_, err = r.run(true, defaultTimeout, append([]string{"commit", "--no-verify", "-m", subject, "-m", body, "--"}, keep...)...)
+		args := []string{literal, "commit", "--no-verify", "-m", subject, "-m", body}
+		if !recased { // git cannot name a file whose case changed; commit what is staged
+			args = append(append(args, "--"), keep...)
+		}
+		_, err = r.run(true, defaultTimeout, args...)
 		return err
 	}()
 	if err != nil {
 		slog.Error("auto-commit failed", "paths", paths, "err", err)
 	}
 	return err
+}
+
+// Preserve commits the current content of paths if it is not in the history
+// yet, whoever wrote it (this app a moment ago, Obsidian, a script). The
+// vault calls it before it overwrites, moves or deletes files, so what was
+// there can always be restored. Files git ignores are left alone, and a
+// disabled repository preserves nothing.
+func (r *Repo) Preserve(paths []string) error {
+	if !r.Enabled() || len(paths) == 0 {
+		return nil
+	}
+	r.workMu.Lock()
+	defer r.workMu.Unlock()
+	dirty, err := r.dirty(paths...)
+	if err != nil || len(dirty) == 0 {
+		return err
+	}
+	return r.commit(r.keepMessages(dirty))
+}
+
+// keepMessages gives every path the message it is queued with, or one that
+// says its content was kept.
+func (r *Repo) keepMessages(paths []string) map[string]string {
+	message := "web: keep " + paths[0]
+	if len(paths) > 1 {
+		message = fmt.Sprintf("web: keep %d files", len(paths))
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	batch := make(map[string]string, len(paths))
+	for _, p := range paths {
+		batch[p] = message
+		if queued, ok := r.pending[p]; ok {
+			batch[p] = queued
+		}
+	}
+	return batch
+}
+
+// dirty lists the files that differ from the last commit, untracked ones
+// included and ignored ones not: those at or below paths, or all of them.
+func (r *Repo) dirty(paths ...string) ([]string, error) {
+	args := append([]string{"status", "--porcelain", "-z", "-uall", "--no-renames", "--"}, r.pathspecs(paths)...)
+	out, err := r.runRaw("", true, defaultTimeout, args...)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, entry := range splitNUL(string(out)) {
+		if len(entry) > 3 { // "XY path"
+			files = append(files, entry[3:])
+		}
+	}
+	return files, nil
+}
+
+// followCase makes the index follow files whose name changed only in case
+// (note.md -> Note.md) on a disk that ignores case. Git keeps the old name
+// there and then refuses every commit of the new one. It returns the paths to
+// add, with the names files really have, and whether the index was changed.
+func (r *Repo) followCase(paths []string) ([]string, bool, error) {
+	if !r.cfg.Load().ignoreCase {
+		return paths, false, nil
+	}
+	out, err := r.runRaw("", true, defaultTimeout, append([]string{"ls-files", "-z", "--"}, r.pathspecs(paths)...)...)
+	if err != nil {
+		return nil, false, err
+	}
+	var stale, actual []string
+	for _, tracked := range splitNUL(string(out)) {
+		if name := r.nameOnDisk(tracked); name != "" && name != tracked {
+			stale, actual = append(stale, tracked), append(actual, name)
+		}
+	}
+	if len(stale) == 0 {
+		return paths, false, nil
+	}
+	if _, err := r.run(true, defaultTimeout, append([]string{literal, "rm", "-q", "--cached", "--"}, stale...)...); err != nil {
+		return nil, false, err
+	}
+	for _, p := range paths {
+		if name := r.nameOnDisk(p); (name == "" || name == p) && !slices.Contains(actual, p) {
+			actual = append(actual, p)
+		}
+	}
+	return actual, true, nil
+}
+
+// nameOnDisk is rel with every component spelled as the folder lists it, or
+// "" when it does not exist.
+func (r *Repo) nameOnDisk(rel string) string {
+	dir, name := r.root, ""
+	for _, part := range strings.Split(rel, "/") {
+		if _, err := os.Lstat(filepath.Join(dir, part)); err != nil {
+			return ""
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return ""
+		}
+		found := part
+		for _, e := range entries {
+			if e.Name() == part {
+				found = part
+				break
+			}
+			if strings.EqualFold(e.Name(), part) {
+				found = e.Name()
+			}
+		}
+		dir, name = filepath.Join(dir, found), name+"/"+found
+	}
+	return name[1:]
+}
+
+// pathspecs names paths exactly, or in any case when the disk ignores it, for
+// git commands run without literal.
+func (r *Repo) pathspecs(paths []string) []string {
+	magic := ":(literal)"
+	if r.cfg.Load().ignoreCase {
+		magic = ":(literal,icase)"
+	}
+	specs := make([]string, len(paths))
+	for i, p := range paths {
+		specs[i] = magic + p
+	}
+	return specs
 }
 
 // committable returns the paths `git add -A` can be given: those that exist
@@ -426,7 +598,7 @@ func (r *Repo) committable(paths []string) ([]string, error) {
 		}
 	}
 	if len(missing) > 0 {
-		out, err := r.run(true, defaultTimeout, append([]string{"ls-files", "-z", "--"}, missing...)...)
+		out, err := r.run(true, defaultTimeout, append([]string{literal, "ls-files", "-z", "--"}, missing...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -625,8 +797,9 @@ func (r *Repo) LastSync() *SyncResult {
 }
 
 // Sync commits pending edits, rebases local commits onto origin/<branch>
-// (autostashing uncommitted changes) and pushes. A conflicting rebase is
-// aborted, leaving the work tree untouched, and reported as
+// (setting uncommitted changes aside meanwhile) and pushes. Notes can be
+// edited and committed all the while, except during the local rebase. A
+// conflicting rebase is aborted, leaving the work tree untouched, and reported as
 // "远程与本地修改冲突，已取消同步，本地内容未受影响。\n<git output>".
 // The API answers 409 with the error text for every Sync error.
 func (r *Repo) Sync() (*SyncResult, error) {
@@ -639,18 +812,7 @@ func (r *Repo) Sync() (*SyncResult, error) {
 	defer r.syncMu.Unlock()
 
 	r.Flush()
-	r.mu.Lock()
-	r.syncing = true
-	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		r.syncing = false
-		r.mu.Unlock()
-	}()
-
-	r.workMu.Lock()
 	result, err := r.doSync()
-	r.workMu.Unlock()
 
 	at := time.Now().Format("2006-01-02T15:04:05-0700")
 	if err != nil {
@@ -684,34 +846,18 @@ func (r *Repo) doSync() (*SyncResult, error) {
 		return nil, err
 	}
 	branch := pystr.Strip(branchOut)
+	if branch == "HEAD" || r.operationInProgress() {
+		// Pushing now would publish a half-finished state, or create a
+		// remote branch that is literally called HEAD.
+		return nil, errors.New("仓库里有没做完的合并或变基，或者当前不在任何分支上，请先用 git 处理好再同步")
+	}
 	upstream := "origin/" + branch
 	if _, err := r.run(true, networkTimeout, "fetch", "origin", branch); err != nil {
 		return nil, err
 	}
-	behind, _, err := r.counts(upstream)
+	behind, changed, err := r.rebase(upstream)
 	if err != nil {
 		return nil, err
-	}
-	changed := []string{}
-	if behind > 0 {
-		beforeOut, err := r.run(true, defaultTimeout, "rev-parse", "HEAD")
-		if err != nil {
-			return nil, err
-		}
-		before := pystr.Strip(beforeOut)
-		if _, err := r.run(true, networkTimeout, "rebase", "--autostash", upstream); err != nil {
-			_, _ = r.run(false, defaultTimeout, "rebase", "--abort")
-			return nil, fmt.Errorf("远程与本地修改冲突，已取消同步，本地内容未受影响。\n%w", err)
-		}
-		diff, err := r.run(true, defaultTimeout, "diff", "--name-only", before, "HEAD")
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range pystr.SplitLines(diff) {
-			if p != "" {
-				changed = append(changed, p)
-			}
-		}
 	}
 	_, aheadAfter, err := r.counts(upstream)
 	if err != nil {
@@ -723,6 +869,76 @@ func (r *Repo) doSync() (*SyncResult, error) {
 		}
 	}
 	return &SyncResult{OK: true, Pulled: behind, Pushed: aheadAfter, Changed: changed}, nil
+}
+
+// operationInProgress reports whether a merge, rebase or cherry-pick was
+// started in the work tree and not finished.
+func (r *Repo) operationInProgress() bool {
+	for _, name := range []string{"rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"} {
+		out, err := r.run(false, defaultTimeout, "rev-parse", "--git-path", name)
+		if err != nil {
+			continue
+		}
+		p := pystr.Strip(out)
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(r.root, p)
+		}
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// rebase puts the local commits on top of upstream and returns how many
+// commits that brought in and the files they changed. It is the only part of
+// a sync that touches the notes, so it alone holds the work tree lock.
+func (r *Repo) rebase(upstream string) (behind int, changed []string, err error) {
+	r.workTree.Lock()
+	defer r.workTree.Unlock()
+	r.workMu.Lock()
+	defer r.workMu.Unlock()
+	behind, _, err = r.counts(upstream)
+	if err != nil || behind == 0 {
+		return behind, []string{}, err
+	}
+	if err := r.commitOverlap(upstream); err != nil {
+		return 0, nil, err
+	}
+	beforeOut, err := r.run(true, defaultTimeout, "rev-parse", "HEAD")
+	if err != nil {
+		return 0, nil, err
+	}
+	if _, err := r.run(true, networkTimeout, "rebase", "--autostash", upstream); err != nil {
+		_, _ = r.run(false, defaultTimeout, "rebase", "--abort")
+		return 0, nil, fmt.Errorf("远程与本地修改冲突，已取消同步，本地内容未受影响。\n%w", err)
+	}
+	diff, err := r.runRaw("", true, defaultTimeout, "diff", "--name-only", "-z", pystr.Strip(beforeOut), "HEAD")
+	if err != nil {
+		return 0, nil, err
+	}
+	return behind, append([]string{}, splitNUL(string(diff))...), nil
+}
+
+// commitOverlap commits the uncommitted files that upstream changed too.
+// Left to --autostash, git would put such a file back with conflict markers
+// in it and still report success. As a commit, a real conflict stops the
+// rebase, which is then undone.
+func (r *Repo) commitOverlap(upstream string) error {
+	dirty, err := r.dirty()
+	if err != nil || len(dirty) == 0 {
+		return err
+	}
+	out, err := r.runRaw("", true, defaultTimeout, "diff", "--name-only", "--no-renames", "-z", "HEAD..."+upstream)
+	if err != nil {
+		return err
+	}
+	incoming := splitNUL(string(out))
+	both := slices.DeleteFunc(dirty, func(p string) bool { return !slices.Contains(incoming, p) })
+	if len(both) == 0 {
+		return nil
+	}
+	return r.commit(r.keepMessages(both))
 }
 
 // redactURLCredentials removes userinfo from remote URLs before they are
@@ -771,13 +987,14 @@ type Commit struct {
 const DefaultHistoryLimit = 50
 
 // History lists the newest commits touching path (following renames). It is
-// empty for a disabled repository or when git fails.
+// empty for a disabled repository or when git fails. Commits that deleted the
+// file are left out: they hold no version of it.
 func (r *Repo) History(path string, limit int) []Commit {
 	entries := []Commit{}
 	if !r.Enabled() {
 		return entries
 	}
-	out, err := r.run(false, defaultTimeout, "log", "--follow", fmt.Sprintf("-n%d", limit),
+	out, err := r.run(false, defaultTimeout, literal, "log", "--follow", "--diff-filter=d", fmt.Sprintf("-n%d", limit),
 		"--format=%H%x1f%an%x1f%aI%x1f%s", "--", path)
 	if err != nil {
 		return entries
@@ -796,12 +1013,18 @@ func (r *Repo) History(path string, limit int) []Commit {
 // Revisions that are not 7–40 lowercase hex digits yield ErrInvalidRevision;
 // other failures carry git's message. Both map to 404 in the API.
 func (r *Repo) Show(rev, path string) (string, error) {
+	data, err := r.ShowBytes(rev, path)
+	return pystr.ReadText(data), err
+}
+
+// ShowBytes is Show with the file's bytes exactly as they were committed.
+func (r *Repo) ShowBytes(rev, path string) ([]byte, error) {
 	if !revRE.MatchString(rev) {
-		return "", ErrInvalidRevision
+		return nil, ErrInvalidRevision
 	}
-	names, err := r.run(false, defaultTimeout, "log", "--follow", "--name-only", "--format=%H", "--", path)
+	names, err := r.run(false, defaultTimeout, literal, "log", "--follow", "--name-only", "--format=%H", "--", path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	currentRev, lookup := "", path
 	for _, line := range pystr.SplitLines(names) {
@@ -813,7 +1036,7 @@ func (r *Repo) Show(rev, path string) (string, error) {
 			break
 		}
 	}
-	return r.run(true, defaultTimeout, "show", rev+":"+lookup)
+	return r.runRaw("", true, defaultTimeout, "show", rev+":"+lookup)
 }
 
 // ----------------------------------------------------------------- setup

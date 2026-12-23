@@ -25,7 +25,7 @@ export interface AppInfo {
 export type FlushReason = "close" | "quit";
 
 /** MenuCommand names a command of the native menu that the page carries out. */
-export type MenuCommand = "new-note" | "open-vault" | "settings" | "toggle-sidebar" | "reveal-vault" | "search";
+export type MenuCommand = "new-note" | "open-vault" | "settings" | "toggle-sidebar" | "reveal-vault" | "search" | "quick-open";
 
 /**
  * OpenRequest is what a marginalia:// deep link asks the page to show:
@@ -70,7 +70,7 @@ export const Native = {
 export const events = {
   /**
    * MenuEvent carries the id of a menu command: "new-note", "open-vault",
-   * "settings", "toggle-sidebar", "reveal-vault", "search".
+   * "settings", "toggle-sidebar", "reveal-vault", "search", "quick-open".
    */
   menu: event<MenuCommand>("menu"),
   /** OpenEvent carries a marginalia:// deep link: open a note or search. */

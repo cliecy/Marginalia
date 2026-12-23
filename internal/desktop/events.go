@@ -27,6 +27,7 @@ const (
 	CommandToggleSidebar MenuCommand = "toggle-sidebar"
 	CommandRevealVault   MenuCommand = "reveal-vault"
 	CommandSearch        MenuCommand = "search"
+	CommandQuickOpen     MenuCommand = "quick-open"
 )
 
 // OpenRequest is what a marginalia:// deep link asks the page to show:
@@ -39,7 +40,7 @@ type OpenRequest struct {
 }
 
 // MenuEvent carries the id of a menu command: "new-note", "open-vault",
-// "settings", "toggle-sidebar", "reveal-vault", "search".
+// "settings", "toggle-sidebar", "reveal-vault", "search", "quick-open".
 var MenuEvent = mygo.NewEvent[MenuCommand]("menu")
 
 // OpenEvent carries a marginalia:// deep link: open a note or search.
