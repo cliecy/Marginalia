@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api.js";
 import { LinkResolver } from "../lib/markdown.js";
-import { isDesktop, onFlushRequest, onMenu, onOpenLink, reveal } from "../lib/native.js";
+import { isDesktop, isMac, onFlushRequest, onMenu, onOpenLink, reveal } from "../lib/native.js";
 import { confirm, prompt } from "../ui/Dialog.jsx";
 import { toast } from "../ui/Toast.jsx";
 import { createEmitter, useEvent, useStoredState } from "./hooks.js";
@@ -38,6 +38,9 @@ export function walkTree(nodes, visit, parents = []) {
     if (node.type === "folder") walkTree(node.children || [], visit, [...parents, node]);
   }
 }
+
+/** Characters a note's path cannot have if [[links]] are to reach it. */
+const UNLINKABLE = "#^[]|";
 
 const within = (path, target) => path === target || path?.startsWith(`${target}/`);
 
@@ -274,6 +277,12 @@ export function AppProvider({ me, reloadMe, children }) {
     [route.view, go],
   );
 
+  const [quickOpen, setQuickOpen] = useState(false);
+  /** Opens quick open, or closes it again; not over another dialog. */
+  const toggleQuickOpen = useCallback(() => {
+    setQuickOpen((open) => !open && !document.querySelector(".dlg-scrim:not(.leaving)"));
+  }, []);
+
   /** Expands the tree to a folder or file and scrolls it into view. */
   const revealInTree = useCallback(
     (path) => {
@@ -341,12 +350,16 @@ export function AppProvider({ me, reloadMe, children }) {
       const to = await prompt({
         title: "重命名 / 移动",
         icon: "edit",
-        message: "其他笔记里指向它的双链会自动更新。",
+        message: "其他笔记里指向它的链接会自动更新。",
         label: "新路径",
         defaultValue: path,
         selectName: true,
         mono: true,
         confirmLabel: "移动",
+        validate: (value) => {
+          const bad = [...UNLINKABLE].find((char) => value.includes(char) && !path.includes(char));
+          return bad ? `路径里不能有 ${bad}，否则 [[双链]] 指不到它` : null;
+        },
       });
       if (!to || to === path) return null;
       try {
@@ -373,17 +386,23 @@ export function AppProvider({ me, reloadMe, children }) {
 
   const deletePath = useCallback(
     async (path, { folder = false } = {}) => {
+      const affectsOpen = route.view === "notes" && route.path && within(route.path, path);
       const ok = await confirm({
         title: `删除「${noteTitle(path) || path}」？`,
         // Both servers delete only empty folders.
-        message: folder ? "只能删除空文件夹。" : "之后可以从 git 历史中找回。",
+        message: folder ? "只能删除空文件夹。" : me.git ? "之后可以从 git 历史中找回。" : "笔记库没有启用 git，删除后无法找回。",
         confirmLabel: "删除",
         danger: true,
       });
       if (!ok) return false;
       try {
+        // What was typed last belongs in the version git keeps.
+        if (affectsOpen && !(await flushEdits())) {
+          toast.err("当前笔记没能保存，先处理保存失败再删除");
+          return false;
+        }
         await api.remove(path);
-        if (route.view === "notes" && route.path && within(route.path, path)) navigate("#!/notes", { replace: true });
+        if (affectsOpen) navigate("#!/notes", { replace: true });
         notifyVaultChanged([path]);
         toast.ok("已删除");
         return true;
@@ -392,7 +411,7 @@ export function AppProvider({ me, reloadMe, children }) {
         return false;
       }
     },
-    [notifyVaultChanged, route.view, route.path],
+    [flushEdits, me.git, notifyVaultChanged, route.view, route.path],
   );
 
   /** Uploads files into a folder (default: the assets folder). Resolves to the stored paths. */
@@ -477,6 +496,7 @@ export function AppProvider({ me, reloadMe, children }) {
     else if (action === "toggle-sidebar") toggleSidebar();
     else if (action === "reveal-vault") revealPath("");
     else if (action === "search") focusSearch("");
+    else if (action === "quick-open") toggleQuickOpen();
   });
   const onDeepLink = useEvent((request) => {
     if (request?.path) openNote(request.path);
@@ -494,6 +514,10 @@ export function AppProvider({ me, reloadMe, children }) {
     if (key === "k" && !event.shiftKey) {
       event.preventDefault();
       focusSearch("");
+    } else if (key === "p" && !event.shiftKey && (!isMac || !event.ctrlKey)) {
+      // On a Mac Ctrl+P moves the caret up a line.
+      event.preventDefault();
+      toggleQuickOpen();
     } else if (!isDesktop && key === "\\") {
       // In the desktop app the View menu owns ⌘\.
       event.preventDefault();
@@ -544,6 +568,8 @@ export function AppProvider({ me, reloadMe, children }) {
     sidebarCollapsed,
     setSidebarCollapsed,
     toggleSidebar,
+    quickOpen,
+    setQuickOpen,
 
     events: emitter,
     notifyVaultChanged,

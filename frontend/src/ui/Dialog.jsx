@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import Button, { IconButton } from "./Button.jsx";
 import Icon from "./Icon.jsx";
 import { Input } from "./Field.jsx";
+import { isComposingKey } from "./keys.js";
 
 const EXIT_MS = 160;
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -15,6 +16,7 @@ const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select
  * @param {boolean} props.open
  * @param {() => void} props.onClose
  * @param {React.ReactNode} [props.title]
+ * @param {string} [props.label]    its name for screen readers when it shows no title
  * @param {string} [props.icon]     icon beside the title
  * @param {React.ReactNode} [props.footer] the button bar (right-aligned)
  * @param {React.ReactNode} [props.footerNote] muted text at the left of the bar
@@ -22,7 +24,7 @@ const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select
  * @param {boolean} [props.dismissable] Escape / scrim close it (default true)
  * @param {boolean} [props.flush]   no body padding (lists, diffs)
  */
-export function Dialog({ open, onClose, title, icon, footer, footerNote, width = 440, dismissable = true, flush = false, className = "", children }) {
+export function Dialog({ open, onClose, title, label, icon, footer, footerNote, width = 440, dismissable = true, flush = false, className = "", children }) {
   const [mounted, setMounted] = useState(open);
   const panel = useRef(null);
   const restore = useRef(null);
@@ -60,6 +62,7 @@ export function Dialog({ open, onClose, title, icon, footer, footerNote, width =
     });
     const onKey = (event) => {
       if (event.key === "Escape" && dismissable) {
+        if (isComposingKey(event)) return; // the input method cancels its conversion
         event.stopPropagation();
         closeRef.current?.();
       } else if (event.key === "Tab") {
@@ -98,6 +101,7 @@ export function Dialog({ open, onClose, title, icon, footer, footerNote, width =
         role="dialog"
         aria-modal="true"
         aria-labelledby={shown.title ? titleId : undefined}
+        aria-label={shown.title ? undefined : label}
         tabIndex={-1}
         className={`dlg ${flush ? "dlg-flush" : ""} ${className}`.replace(/\s+/g, " ").trim()}
         style={{ "--dlg-w": `${width}px` }}

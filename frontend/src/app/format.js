@@ -60,3 +60,21 @@ export const noteTitle = (path) => (path || "").split("/").pop().replace(/\.md$/
 
 /** "Knowledge/机器学习/PPO.md" → "Knowledge/机器学习". */
 export const parentFolder = (path) => (path || "").split("/").slice(0, -1).join("/");
+
+const COMMIT_ACTIONS = { edit: "编辑", create: "新建", upload: "上传", move: "移动", delete: "删除", update: "编辑", keep: "覆盖前的内容" };
+
+/**
+ * What a commit did, in the history of one note: "web: edit a/b.md" → "编辑",
+ * "ai: 整理 B" → "AI：整理 B". Subjects not written by the app stay as they are.
+ */
+export function commitTitle(subject) {
+  const text = (subject || "").trim();
+  if (!text) return "提交";
+  const [, source, rest] = /^(web|ai|mcp|chat): (.+)$/s.exec(text) || [];
+  if (!source) return text;
+  if (source === "chat") return "对话";
+  if (source !== "web") return `${source.toUpperCase()}：${rest}`;
+  const restored = / from ([0-9a-f]{7})$/.exec(rest);
+  if (rest.startsWith("restore ") && restored) return `恢复到 ${restored[1]}`;
+  return COMMIT_ACTIONS[rest.split(" ")[0]] ?? rest;
+}

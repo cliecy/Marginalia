@@ -8,7 +8,9 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const state = vi.hoisted(() => ({
   editorProps: null,
   app: null,
-  api: { note: vi.fn(), save: vi.fn() },
+  infoProps: null,
+  dialogs: {},
+  api: { note: vi.fn(), save: vi.fn(), restore: vi.fn() },
 }));
 
 vi.mock("./NotePage.css", () => ({}));
@@ -16,7 +18,7 @@ vi.mock("../app/AppContext.jsx", () => ({ useApp: () => state.app }));
 vi.mock("../app/router.js", () => ({ navigate: vi.fn() }));
 vi.mock("../lib/api.js", async (importOriginal) => {
   const actual = await importOriginal();
-  return { ...actual, api: { ...actual.api, note: state.api.note, save: state.api.save } };
+  return { ...actual, api: { ...actual.api, note: state.api.note, save: state.api.save, restore: state.api.restore } };
 });
 
 vi.mock("../components/Editor.jsx", async () => {
@@ -41,7 +43,12 @@ vi.mock("../components/Editor.jsx", async () => {
 });
 vi.mock("../components/Preview.jsx", () => ({ default: () => null }));
 vi.mock("../components/AIPanel.jsx", () => ({ default: () => null }));
-vi.mock("../components/InfoPanel.jsx", () => ({ default: () => null }));
+vi.mock("../components/InfoPanel.jsx", () => ({
+  default: (props) => {
+    state.infoProps = props;
+    return null;
+  },
+}));
 vi.mock("../components/DiffView.jsx", () => ({ default: () => null }));
 vi.mock("../components/Slides.jsx", () => ({ default: () => null }));
 vi.mock("../shell/FileTree.jsx", () => ({ default: () => null }));
@@ -59,7 +66,14 @@ vi.mock("../ui/Button.jsx", async () => {
   };
 });
 vi.mock("../ui/CopyField.jsx", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
-vi.mock("../ui/Dialog.jsx", () => ({ Dialog: () => null, confirm: vi.fn(), prompt: vi.fn() }));
+vi.mock("../ui/Dialog.jsx", () => ({
+  Dialog: (props) => {
+    state.dialogs[props.title] = props;
+    return null;
+  },
+  confirm: vi.fn(),
+  prompt: vi.fn(),
+}));
 vi.mock("../ui/EmptyState.jsx", () => ({ default: () => null }));
 vi.mock("../ui/Icon.jsx", () => ({ default: () => null }));
 vi.mock("../ui/Popover.jsx", () => ({ MenuButton: () => null }));
@@ -129,6 +143,9 @@ beforeEach(() => {
   state.editorProps = null;
   state.api.note.mockReset();
   state.api.save.mockReset();
+  state.api.restore.mockReset();
+  state.infoProps = null;
+  state.dialogs = {};
   state.api.note.mockResolvedValue({ content: "A", etag: "e1" });
   state.app = {
     route: { view: "notes", path: "note.md", state: null },
@@ -302,5 +319,126 @@ describe("NotePage autosave", () => {
     const settled = new Event("beforeunload", { cancelable: true });
     window.dispatchEvent(settled);
     expect(settled.defaultPrevented).toBe(false);
+  });
+});
+
+/** Lets the regular look at the disk happen. */
+async function outsideCheck() {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10000);
+  });
+  await flush();
+}
+
+describe("NotePage and edits made elsewhere", () => {
+  it("shows them while the note has no unsaved text", async () => {
+    await renderNote();
+    api.note.mockResolvedValue({ content: "from Obsidian", etag: "e2" });
+    await outsideCheck();
+    expect(state.editorProps.value).toBe("from Obsidian");
+
+    // The next edit builds on that version.
+    api.save.mockResolvedValue({ etag: "e3" });
+    await edit("from Obsidian!");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1200);
+    });
+    expect(api.save).toHaveBeenLastCalledWith("note.md", "from Obsidian!", "e2", { keepalive: false });
+  });
+
+  it("looks at once when the window gets the focus", async () => {
+    await renderNote();
+    api.note.mockResolvedValue({ content: "from Obsidian", etag: "e2" });
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flush();
+    expect(state.editorProps.value).toBe("from Obsidian");
+  });
+
+  it("keeps text typed while the disk version is being read", async () => {
+    await renderNote();
+    const reading = deferred();
+    api.note.mockImplementationOnce(() => reading.promise);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await edit("typed");
+    await act(async () => {
+      reading.resolve({ content: "from Obsidian", etag: "e2" });
+    });
+    await flush();
+    expect(state.editorProps.value).toBe("typed");
+
+    // It is saved against the version it was typed on, so the server reports the conflict.
+    api.save.mockRejectedValue(new ApiError(409, "笔记在别处被修改过", "etag_mismatch"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1200);
+    });
+    await flush();
+    expect(api.save).toHaveBeenLastCalledWith("note.md", "typed", "e1", { keepalive: false });
+    expect(container.textContent).toContain("有冲突");
+    await outsideCheck();
+    expect(state.editorProps.value).toBe("typed");
+  });
+
+  it("does not fall back to a version read before a save finished", async () => {
+    await renderNote();
+    const reading = deferred();
+    api.note.mockImplementationOnce(() => reading.promise);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    const savingB = await startSavingB();
+    await act(async () => {
+      savingB.resolve({ etag: "e2" });
+    });
+    await flush();
+    await act(async () => {
+      reading.resolve({ content: "A", etag: "e1" });
+    });
+    await flush();
+    expect(state.editorProps.value).toBe("B");
+  });
+});
+
+describe("NotePage restore", () => {
+  const openHistory = async () => {
+    localStorage.setItem("mn.right", JSON.stringify("history"));
+    await renderNote();
+  };
+  const restore = async () => {
+    await act(async () => {
+      state.infoProps.onRestore("abcdef1234", "old");
+    });
+    const buttons = state.dialogs["恢复这个版本"].footer.props.children;
+    await act(async () => {
+      buttons[1].props.onClick();
+    });
+    await flush();
+  };
+
+  it("saves the current text first, then shows the restored version", async () => {
+    await openHistory();
+    await edit("unsaved");
+    api.save.mockResolvedValue({ etag: "e2" });
+    api.restore.mockImplementation(async () => {
+      api.note.mockResolvedValue({ content: "old", etag: "e3" });
+      return { path: "note.md", etag: "e3" };
+    });
+    await restore();
+    expect(api.save).toHaveBeenLastCalledWith("note.md", "unsaved", "e1", { keepalive: false });
+    expect(api.restore).toHaveBeenCalledWith("note.md", "abcdef1234", "e2");
+    expect(state.editorProps.value).toBe("old");
+    expect(container.textContent).toContain("已保存");
+  });
+
+  it("does not restore over text that could not be saved", async () => {
+    await openHistory();
+    await edit("unsaved");
+    api.save.mockRejectedValue(new ApiError(500, "disk full"));
+    await restore();
+    expect(api.restore).not.toHaveBeenCalled();
+    expect(state.editorProps.value).toBe("unsaved");
   });
 });

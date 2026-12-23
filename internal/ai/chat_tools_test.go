@@ -423,3 +423,40 @@ func TestChatToolDefsJSONValid(t *testing.T) {
 		t.Fatalf("marshal defs: %v", err)
 	}
 }
+
+// read_note shows only the start of a long note, so write_note must not
+// replace all of it; edit_note still works anywhere in it.
+func TestRunChatWriteNoteKeepsLongNotes(t *testing.T) {
+	v := chatTestVault(t)
+	if _, err := v.WriteNote("Knowledge/Long.md", strings.Repeat("长", focusNoteLimit)+"\n尾巴\n", nil); err != nil {
+		t.Fatal(err)
+	}
+	llm := &scriptedStreamer{turns: []scriptedTurn{
+		{res: TurnResult{ToolCalls: []ToolCall{
+			{ID: "c1", Type: "function", Function: ToolCallFunction{Name: "write_note", Arguments: `{"path":"Knowledge/Long.md","content":"短"}`}},
+			{ID: "c2", Type: "function", Function: ToolCallFunction{Name: "edit_note", Arguments: `{"path":"Knowledge/Long.md","old_text":"尾巴","new_text":"结尾"}`}},
+		}}},
+		{res: TurnResult{Content: "好"}},
+	}}
+	var proposals []*Proposal
+	err := RunChat(context.Background(), llm, v, 20000, ChatRequest{
+		History: []Message{{Role: RoleUser, Content: "改写"}},
+		Scope:   ScopeVault,
+	}, func(ev ChatEvent) error {
+		if ev.Proposal != nil {
+			proposals = append(proposals, ev.Proposal)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range llm.calls[1].msgs {
+		if m.ToolCallID == "c1" && !strings.Contains(*m.Content, "edit_note") {
+			t.Errorf("write_note answered %q", *m.Content)
+		}
+	}
+	if len(proposals) != 1 || !strings.HasSuffix(proposals[0].After, "长\n结尾\n") {
+		t.Errorf("%d proposals, want only the edit", len(proposals))
+	}
+}

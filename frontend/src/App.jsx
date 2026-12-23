@@ -3,6 +3,7 @@ import { AppProvider, useApp } from "./app/AppContext.jsx";
 import { useMediaQuery } from "./app/hooks.js";
 import { useRoute } from "./app/router.js";
 import { api, ApiError } from "./lib/api.js";
+import QuickOpen from "./shell/QuickOpen.jsx";
 import Sidebar from "./shell/Sidebar.jsx";
 import Topbar, { TopbarSlotContext } from "./shell/Topbar.jsx";
 import Button from "./ui/Button.jsx";
@@ -104,6 +105,7 @@ function Shell() {
           </div>
         </TopbarSlotContext.Provider>
       </div>
+      <QuickOpen />
     </div>
   );
 }
