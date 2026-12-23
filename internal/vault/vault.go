@@ -12,6 +12,7 @@
 package vault
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"marginalia/internal/vault/pystr"
@@ -81,10 +83,17 @@ func Stem(p string) string {
 	return name
 }
 
-// Vault is a note folder on disk. It holds no other state, so a single value
-// is safe for concurrent use.
+// Vault is a note folder on disk. It is safe for concurrent use; there must
+// be only one Vault per folder in a process, because its lock is what keeps
+// two writers from overwriting each other.
 type Vault struct {
 	root string // absolute, symlinks resolved
+
+	// mu is held for the whole of every change (check, write, rename), and
+	// by a git sync while it rewrites the work tree.
+	mu     sync.RWMutex
+	keeper func(paths []string) error // see SetKeeper
+	drafts map[string]string          // absolute path -> ETag of this app's last write to it
 }
 
 // New opens the vault rooted at dir. The directory does not need to exist yet
@@ -98,7 +107,29 @@ func New(dir string) (*Vault, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vault: %w", err)
 	}
-	return &Vault{root: realpath(abs)}, nil
+	return &Vault{root: realpath(abs), drafts: map[string]string{}}, nil
+}
+
+// SetKeeper makes fn responsible for keeping what a change is about to
+// replace: it is called with the vault-relative paths of files (or a folder)
+// that will be overwritten, moved or deleted, while the vault is locked, and
+// stores their current content (in git, see gitrepo.Repo.Preserve). When fn
+// fails the change is not made. Set it before the vault is shared.
+func (v *Vault) SetKeeper(fn func(paths []string) error) { v.keeper = fn }
+
+// Locker is the lock every change of the vault holds. Whoever rewrites notes
+// without going through Vault (git sync) must hold it.
+func (v *Vault) Locker() sync.Locker { return &v.mu }
+
+// keep hands files that are about to be replaced to the keeper.
+func (v *Vault) keep(paths ...string) error {
+	if v.keeper == nil || len(paths) == 0 {
+		return nil
+	}
+	if err := v.keeper(paths); err != nil {
+		return fmt.Errorf("没有修改：当前版本存入 git 历史时失败（%w）", err)
+	}
+	return nil
 }
 
 // Root returns the absolute, symlink-free path of the vault folder.
@@ -395,14 +426,34 @@ func (v *Vault) rename(source, destination string) error {
 	if err != nil || dst == ".." || strings.HasPrefix(dst, ".."+string(filepath.Separator)) {
 		return Invalid("path escapes the vault")
 	}
-	return root.Rename(src, filepath.ToSlash(dst))
+	dst = filepath.ToSlash(dst)
+	from, err := root.Stat(src)
+	if err != nil {
+		return err
+	}
+	if to, err := root.Stat(dst); err == nil && os.SameFile(from, to) {
+		return root.Rename(src, dst) // only the case of the name changes
+	}
+	if from.IsDir() {
+		return root.Rename(src, dst) // never replaces a folder that holds anything
+	}
+	return renameNew(root, src, dst)
 }
+
+// errChanged is returned by atomicWrite when another program changed the
+// file while it was being written.
+var errChanged = errors.New("the file changed while it was being written")
 
 // atomicWrite replaces path with data without ever exposing a partial file:
 // the bytes go to a hidden temporary file in the same directory, are fsynced,
 // get the previous file's permissions (0644 for new files) and are renamed
 // into place. Missing parent directories are created.
-func (v *Vault) atomicWrite(target string, data []byte) error {
+//
+// prev is the content the caller decided to replace, nil for a file that must
+// not exist yet. It is compared again right before the rename, because the
+// lock does not stop other programs (Obsidian) from saving in the meantime:
+// a mismatch leaves the file alone and returns errChanged.
+func (v *Vault) atomicWrite(target string, data, prev []byte) error {
 	if err := os.MkdirAll(v.root, 0o777); err != nil {
 		return err
 	}
@@ -423,26 +474,52 @@ func (v *Vault) atomicWrite(target string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	fail := func(err error) error {
-		_ = tmp.Close()
-		_ = root.Remove(tmpName)
-		return err
-	}
+	placed := false
+	defer func() {
+		if !placed {
+			_ = tmp.Close() // fails harmlessly when already closed
+			_ = root.Remove(tmpName)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
+		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fail(err)
-	}
-	if err := root.Chmod(tmpName, mode); err != nil {
-		_ = root.Remove(tmpName)
 		return err
 	}
-	if err := root.Rename(tmpName, name); err != nil {
-		_ = root.Remove(tmpName)
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := root.Chmod(tmpName, mode); err != nil {
+		return err
+	}
+	if prev == nil {
+		err = renameNew(root, tmpName, name)
+	} else {
+		current, readErr := root.ReadFile(name)
+		if readErr != nil || !bytes.Equal(current, prev) {
+			return errChanged
+		}
+		err = root.Rename(tmpName, name)
+	}
+	placed = err == nil
+	return err
+}
+
+// renameNew renames the file from to to, which must not exist (errChanged
+// otherwise). A plain rename would silently replace a file created since the
+// caller looked, so the name is first claimed with an empty file.
+func renameNew(root *os.Root, from, to string) error {
+	claim, err := root.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return errChanged
+	}
+	if err != nil {
+		return err
+	}
+	_ = claim.Close()
+	if err := root.Rename(from, to); err != nil {
+		_ = root.Remove(to)
 		return err
 	}
 	return nil

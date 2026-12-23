@@ -179,3 +179,43 @@ func TestWrittenPathsAndCommitMessage(t *testing.T) {
 		t.Errorf("CommitMessage(long) = %q (%d runes)", got, len([]rune(got)))
 	}
 }
+
+// Moving a note and updating index.md in one changeset is what the vault
+// conventions ask for. The move rewrites the link in index.md, which used to
+// make the update that follows look stale and stop halfway.
+func TestApplyChangesetMoveThenUpdateOfALinkingNote(t *testing.T) {
+	v := applyVault(t)
+	touched, err := ApplyChangeset(v, []Proposal{
+		{Op: OpMove, Path: "a.md", To: "notes/renamed.md", BaseETag: etagOf(t, v, "a.md")},
+		{Op: OpUpdate, Path: "dir/c.md", After: "see [[a]] and more\n", BaseETag: etagOf(t, v, "dir/c.md")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, v, "dir/c.md"); got != "see [[renamed]] and more\n" {
+		t.Errorf("dir/c.md = %q (touched %q)", got, touched)
+	}
+}
+
+// "" as the base of a create means that the path must be free.
+func TestApplyChangesetCreateCanRefuseToOverwrite(t *testing.T) {
+	v := applyVault(t)
+	free := ""
+	_, err := ApplyChangeset(v, []Proposal{
+		{Op: OpUpdate, Path: "a.md", After: "# A2\n", BaseETag: etagOf(t, v, "a.md")},
+		{Op: OpCreate, Path: "b.md", After: "mine\n", BaseETag: &free},
+	})
+	if err == nil || err.Error() != "b.md 已经存在，请重新生成" || !errors.Is(err, vault.ErrInvalid) {
+		t.Errorf("err = %v", err)
+	}
+	if readFile(t, v, "a.md") != "# A\n" || readFile(t, v, "b.md") != "# B\n" {
+		t.Error("something was written")
+	}
+	// A path that the changeset itself frees is free.
+	if _, err := ApplyChangeset(v, []Proposal{
+		{Op: OpMove, Path: "b.md", To: "old/b.md"},
+		{Op: OpCreate, Path: "b.md", After: "mine\n", BaseETag: &free},
+	}); err != nil || readFile(t, v, "b.md") != "mine\n" {
+		t.Errorf("err = %v, b.md = %q", err, readFile(t, v, "b.md"))
+	}
+}

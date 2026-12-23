@@ -453,30 +453,6 @@ func TestSyncWithoutRemote(t *testing.T) {
 	}
 }
 
-func TestFlushWaitsForSync(t *testing.T) {
-	isolateGit(t)
-	repo, root := newRepo(t)
-	write(t, filepath.Join(root, "n.md"), "x")
-	repo.mu.Lock()
-	repo.syncing = true
-	repo.mu.Unlock()
-	repo.Record([]string{"n.md"}, "web: x", true)
-	if repo.Pending() != 1 {
-		t.Fatal("flush during sync must keep the queue")
-	}
-	repo.mu.Lock()
-	retry := repo.timer != nil
-	repo.syncing = false
-	repo.mu.Unlock()
-	if !retry {
-		t.Error("no retry scheduled")
-	}
-	repo.Close()
-	if repo.Pending() != 0 || len(repo.History("n.md", 5)) != 1 {
-		t.Error("Close did not commit")
-	}
-}
-
 func TestConcurrentSyncRefused(t *testing.T) {
 	isolateGit(t)
 	repo, _ := newRepo(t)

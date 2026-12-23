@@ -56,7 +56,7 @@ func (s *Server) saveNote(w http.ResponseWriter, r *http.Request, st *state) err
 	if err := maxChars("content", *body.Content, 20_000_000); err != nil {
 		return err
 	}
-	result, err := st.vault.WriteNote(*body.Path, *body.Content, body.BaseETag)
+	result, err := st.vault.SaveDraft(*body.Path, *body.Content, body.BaseETag)
 	if err != nil {
 		return err
 	}
@@ -121,8 +121,8 @@ func (s *Server) move(w http.ResponseWriter, r *http.Request, st *state) error {
 	return nil
 }
 
-// DELETE /api/note?path=: delete a file or an empty folder; the latest
-// content is committed first so history keeps it.
+// DELETE /api/note?path=: delete a file or an empty folder. The vault commits
+// the file's current content first (see vault.SetKeeper).
 func (s *Server) deleteNote(w http.ResponseWriter, r *http.Request, st *state) error {
 	path, err := queryParam(r, "path")
 	if err != nil {

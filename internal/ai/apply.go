@@ -2,6 +2,7 @@ package ai
 
 import (
 	"errors"
+	"slices"
 
 	"marginalia/internal/vault"
 	"marginalia/internal/vault/pystr"
@@ -15,19 +16,37 @@ import (
 // First every update, move and delete that carries a BaseETag is checked
 // against the vault; if any note is gone or changed since it was proposed,
 // nothing is written and the error is a 400 vault error with Python's text
-// ("<path> 已不存在，请重新生成" / "<path> 在生成后被修改过，请重新生成"). Then the
-// operations run in order: creates overwrite (Python semantics), updates
-// pass BaseETag to vault.WriteNote, moves rewrite links, unknown operations
-// are ignored.
+// ("<path> 已不存在，请重新生成" / "<path> 在生成后被修改过，请重新生成"). A create
+// with an empty BaseETag must not find a file at its path ("<path> 已经存在，
+// 请重新生成"); without one it overwrites (Python semantics).
+//
+// Then the operations run in order, except that the updates checked above go
+// first: a move rewrites links in other notes, which would make a later
+// update of such a note look stale (typically index.md, updated in the same
+// changeset). The move then also corrects the links in the updated text.
+// Unknown operations are ignored.
 //
 // When an operation fails midway, the error is returned together with the
 // paths touched before it (Python returned nothing; the HTTP layer can still
 // commit what was written). Errors are vault errors (map them with
 // vault.StatusOf) or I/O errors.
 func ApplyChangeset(v *vault.Vault, ops []Proposal) ([]string, error) {
+	var updates, others []Proposal
+	freed := []string{} // paths that earlier operations move away or delete
 	for _, op := range ops {
+		if op.Op == OpUpdate && op.BaseETag != nil && *op.BaseETag != "" {
+			updates = append(updates, op)
+		} else {
+			others = append(others, op)
+		}
+		if op.Op == OpCreate && op.BaseETag != nil && !slices.Contains(freed, op.Path) && exists(v, op.Path) {
+			return nil, vault.Invalid(op.Path + " 已经存在，请重新生成")
+		}
 		if op.Op != OpUpdate && op.Op != OpDelete && op.Op != OpMove {
 			continue
+		}
+		if op.Op != OpUpdate {
+			freed = append(freed, op.Path)
 		}
 		if op.BaseETag == nil || *op.BaseETag == "" {
 			continue
@@ -45,14 +64,10 @@ func ApplyChangeset(v *vault.Vault, ops []Proposal) ([]string, error) {
 	}
 
 	touched := []string{}
-	for _, op := range ops {
+	for _, op := range append(updates, others...) {
 		switch op.Op {
 		case OpCreate, OpUpdate:
-			var base *string
-			if op.Op == OpUpdate {
-				base = op.BaseETag
-			}
-			if _, err := v.WriteNote(op.Path, op.After, base); err != nil {
+			if _, err := v.WriteNote(op.Path, op.After, op.BaseETag); err != nil {
 				return touched, err
 			}
 			touched = append(touched, op.Path)

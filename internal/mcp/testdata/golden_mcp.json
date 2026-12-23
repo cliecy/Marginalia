@@ -1786,7 +1786,7 @@
      "content": [
       {
        "type": "text",
-       "text": "已移动到 Archive/nested，更新了 0 篇笔记的链接"
+       "text": "已移动到 Archive/nested，更新了 1 篇笔记的链接"
       }
      ],
      "isError": false
@@ -2196,7 +2196,7 @@
      "content": [
       {
        "type": "text",
-       "text": "- A.md | A | see [[Bee]]\n- AGENTS.md | 约定 | - Inbox/\n- Archive/nested/Same.md | Same | same nested\n- Archive/nested/deep/far.md | far | far away [[Same]] [[nested/Same]] [[./Same]] [[../Same]] [[/Same]]\n- Chats/2025-01-01 1000 hello.md [distilled] | Hello chat | <!-- chat:user -->\n- Chats/2025-02-01 0900 second.md [distilled] | Second | <!-- chat:user -->\n- Chats/no-meta.md [distilled] | 🤖 AI | <!-- chat:assistant -->\n- Knowledge/New.md | New | newer\n- Knowledge/RL/PPO.md [draft] | Proximal Policy Optimization | Links: [[PPO#Section|alias]] [[../A]] [md](../../A.md) [ext](https://x.com) [anchor](#x) | #ppo #rl #tag/sub #中文标签 #强化学习\n- Knowledge/RL/Value.md | Value function | See [[PPO]].\n- Knowledge/Value.md | Value | Another value note linking [[Knowledge/RL/PPO|PPO]]\n- Note 02b.md | Note 02b | zero two b\n- Note 10.md | Note 10 | ten\n- Note 2.md | Note 2 | two [[note 1]]\n- Old.markdown | Old | Old style [[A]] and [[Same]]\n- Same.md | Same | same root\n- bad-utf8.md | bad-utf8 | caf� [[A]] �� end �a\n- badyaml.md | Real Title | body\n- crlf.md | crlf | line one\n- dates.md [True] | 2024 | desc | #1 #2.5 #None #True #x\n- emptyfm.md | Empty FM | \n- listtitle.md | ['a', 'b'] | {'k': 'v'} | #tag-string\n- needle-title.md | needle-title | no body match\n- nofm.md | nofm | Just text without heading that is quite long xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n- note 1.md | note 1 | one\n- search.md | search | Start lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem \n- topics/Bee.md | B | back to [[A|alias]]\n- unicode-search.md | unicode-search | İstanbul ΟΔΟΣ ΣΟΦΙΑ needle\n- Ünïcode été.md | Été Ünicode | Café crème [[A]] ΟΔΟΣ İstanbul"
+       "text": "- A.md | A | see [[Bee]]\n- AGENTS.md | 约定 | - Inbox/\n- Archive/nested/Same.md | Same | same nested\n- Archive/nested/deep/far.md | far | far away [[Same]] [[Archive/nested/Same]] [[./Same]] [[../Same]] [[/Same]]\n- Chats/2025-01-01 1000 hello.md [distilled] | Hello chat | <!-- chat:user -->\n- Chats/2025-02-01 0900 second.md [distilled] | Second | <!-- chat:user -->\n- Chats/no-meta.md [distilled] | 🤖 AI | <!-- chat:assistant -->\n- Knowledge/New.md | New | newer\n- Knowledge/RL/PPO.md [draft] | Proximal Policy Optimization | Links: [[PPO#Section|alias]] [[../A]] [md](../../A.md) [ext](https://x.com) [anchor](#x) | #ppo #rl #tag/sub #中文标签 #强化学习\n- Knowledge/RL/Value.md | Value function | See [[PPO]].\n- Knowledge/Value.md | Value | Another value note linking [[Knowledge/RL/PPO|PPO]]\n- Note 02b.md | Note 02b | zero two b\n- Note 10.md | Note 10 | ten\n- Note 2.md | Note 2 | two [[note 1]]\n- Old.markdown | Old | Old style [[A]] and [[Same]]\n- Same.md | Same | same root\n- bad-utf8.md | bad-utf8 | caf� [[A]] �� end �a\n- badyaml.md | Real Title | body\n- crlf.md | crlf | line one\n- dates.md [True] | 2024 | desc | #1 #2.5 #None #True #x\n- emptyfm.md | Empty FM | \n- listtitle.md | ['a', 'b'] | {'k': 'v'} | #tag-string\n- needle-title.md | needle-title | no body match\n- nofm.md | nofm | Just text without heading that is quite long xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n- note 1.md | note 1 | one\n- search.md | search | Start lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem \n- topics/Bee.md | B | back to [[A|alias]]\n- unicode-search.md | unicode-search | İstanbul ΟΔΟΣ ΣΟΦΙΑ needle\n- Ünïcode été.md | Été Ünicode | Café crème [[A]] ΟΔΟΣ İstanbul"
       }
      ],
      "isError": false
@@ -2477,7 +2477,7 @@
   "A.md": "IyBBCnNlZSBbW0JlZV1dCg==",
   "AGENTS.md": "IyDnuqblrpoKCi0gSW5ib3gvCg==",
   "Archive/nested/Same.md": "c2FtZSBuZXN0ZWQK",
-  "Archive/nested/deep/far.md": "ZmFyIGF3YXkgW1tTYW1lXV0gW1tuZXN0ZWQvU2FtZV1dIFtbLi9TYW1lXV0gW1suLi9TYW1lXV0gW1svU2FtZV1dCg==",
+  "Archive/nested/deep/far.md": "ZmFyIGF3YXkgW1tTYW1lXV0gW1tBcmNoaXZlL25lc3RlZC9TYW1lXV0gW1suL1NhbWVdXSBbWy4uL1NhbWVdXSBbWy9TYW1lXV0K",
   "Chats/2025-01-01 1000 hello.md": "LS0tCnR5cGU6IGNoYXQKdGl0bGU6IEhlbGxvIGNoYXQKc3RhdHVzOiBkaXN0aWxsZWQKY3JlYXRlZDogJzIwMjUtMDEtMDFUMTA6MDA6MDArMDg6MDAnCnVwZGF0ZWQ6ICcyMDI1LTAxLTAxVDEwOjA1OjAwKzA4OjAwJwptb2RlbDogZ3B0CmRpc3RpbGxlZF9pbnRvOgotICdbW0tub3dsZWRnZS9STC9QUE9dXScKLSAnW1tBXV0nCi0tLQoKPCEtLSBjaGF0OnVzZXIgLS0+CiMjIyDwn6eRIOaIkQoKV2hhdCBpcyBbW1BQT11dPwoKPCEtLSBjaGF0OmFzc2lzdGFudCAtLT4KIyMjIPCfpJYgQUkKCkEgcG9saWN5IG1ldGhvZC4K",
   "Chats/2025-02-01 0900 second.md": "LS0tCnRpdGxlOiBTZWNvbmQKc3RhdHVzOiBkaXN0aWxsZWQKdXBkYXRlZDogMjAyNS0wMi0wMSAwOTowMDowMAotLS0KPCEtLSBjaGF0OnVzZXIgLS0+CmhpCg==",
   "Chats/no-meta.md": "LS0tCnN0YXR1czogZGlzdGlsbGVkCi0tLQoKPCEtLSBjaGF0OmFzc2lzdGFudCAtLT4KIyMjIPCfpJYgQUkKCnBsYWluCg==",

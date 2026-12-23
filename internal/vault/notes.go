@@ -1,13 +1,16 @@
 package vault
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"marginalia/internal/vault/pystr"
 )
@@ -38,7 +41,9 @@ func (v *Vault) ReadBytes(rel string) (string, []byte, error) {
 	if !v.isFile(p) {
 		return "", nil, NotFound("file not found")
 	}
+	v.mu.RLock() // a git sync may be rewriting the file
 	data, err := v.readFile(p)
+	v.mu.RUnlock()
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil, NotFound("file not found")
 	}
@@ -86,14 +91,45 @@ func (v *Vault) ReadText(rel string) (string, error) {
 	return pystr.ReadText(data), nil
 }
 
-// WriteNote saves content to a text file atomically.
+// WriteNote saves content to a text file atomically. What it replaces is
+// kept in the history first (see SetKeeper).
 //
 // baseETag implements optimistic locking: nil overwrites unconditionally; a
 // value must equal the file's current ETag, otherwise the write fails with
 // Conflict("the note changed on disk since it was opened"). A non-empty
 // baseETag for a file that no longer exists fails with Conflict("the note was
 // deleted or moved since it was opened"); an empty one creates the file.
+//
+// Text that is not UTF-8 reaches clients with U+FFFD in place of the bytes
+// they cannot see. Writing that back would destroy the original, so it is
+// refused with Invalid.
 func (v *Vault) WriteNote(rel, content string, baseETag *string) (*WriteResult, error) {
+	return v.write(rel, content, baseETag, false)
+}
+
+// SaveDraft is WriteNote for an editor that saves every few seconds. A
+// version this app wrote itself is replaced without keeping it, unless the
+// write is unconditional; anything else (an edit made in Obsidian) is kept.
+// The user's text matters most here: when keeping fails, it is saved anyway.
+func (v *Vault) SaveDraft(rel, content string, baseETag *string) (*WriteResult, error) {
+	return v.write(rel, content, baseETag, true)
+}
+
+func (v *Vault) write(rel, content string, baseETag *string, draft bool) (*WriteResult, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for attempt := 1; ; attempt++ {
+		result, err := v.writeOnce(rel, content, baseETag, draft)
+		if !errors.Is(err, errChanged) {
+			return result, err
+		}
+		if baseETag != nil || attempt == 3 {
+			return nil, Conflict("the note changed on disk since it was opened")
+		}
+	}
+}
+
+func (v *Vault) writeOnce(rel, content string, baseETag *string, draft bool) (*WriteResult, error) {
 	p, err := v.Resolve(rel)
 	if err != nil {
 		return nil, err
@@ -101,28 +137,46 @@ func (v *Vault) WriteNote(rel, content string, baseETag *string) (*WriteResult, 
 	if !IsText(filepath.Base(p)) {
 		return nil, Invalid("only text files can be edited")
 	}
+	data := []byte(content)
+	var current []byte // nil while the file does not exist
 	if v.exists(p) {
 		if !v.isFile(p) {
 			return nil, Invalid("not a file")
 		}
-		current, err := v.readFile(p)
-		if err != nil {
+		if current, err = v.readFile(p); err != nil {
 			return nil, err
 		}
-		if baseETag != nil && *baseETag != ETag(current) {
+		if current == nil {
+			current = []byte{}
+		}
+		etag := ETag(current)
+		if baseETag != nil && *baseETag != etag {
 			return nil, Conflict("the note changed on disk since it was opened")
+		}
+		if !utf8.Valid(current) && strings.ContainsRune(content, utf8.RuneError) && utf8.ValidString(content) {
+			return nil, Invalid("这个文件不是 UTF-8 编码，保存会损坏原文；请先用其他编辑器把它转成 UTF-8")
+		}
+		if !bytes.Equal(current, data) && !(draft && baseETag != nil && v.drafts[p] == etag) {
+			if err := v.keep(v.mustRel(p)); err != nil {
+				if !draft {
+					return nil, err
+				}
+				slog.Error("saving over a version that could not be kept", "err", err)
+			}
 		}
 	} else if baseETag != nil && *baseETag != "" {
 		return nil, Conflict("the note was deleted or moved since it was opened")
 	}
-	data := []byte(content)
-	if err := v.atomicWrite(p, data); err != nil {
-		return nil, err
+	if current == nil || !bytes.Equal(current, data) {
+		if err := v.atomicWrite(p, data, current); err != nil {
+			return nil, err
+		}
 	}
 	info, err := v.stat(p)
 	if err != nil {
 		return nil, err
 	}
+	v.drafts[p] = ETag(data)
 	return &WriteResult{Path: v.mustRel(p), ETag: ETag(data), Mtime: mtimeOf(info)}, nil
 }
 
@@ -147,7 +201,12 @@ func (v *Vault) Create(rel, content string, folder bool) (*WriteResult, error) {
 	if !IsText(filepath.Base(p)) {
 		return nil, Invalid("new notes must end in .md")
 	}
-	return v.WriteNote(rel, content, nil)
+	mustBeNew := ""
+	result, err := v.WriteNote(rel, content, &mustBeNew)
+	if errors.Is(err, ErrConflict) {
+		return nil, Conflict("a file or folder with that name already exists")
+	}
+	return result, err
 }
 
 // finderJunk lists metadata files macOS Finder drops into folders. They are
@@ -157,11 +216,14 @@ var finderJunk = map[string]bool{".DS_Store": true}
 // Delete removes a file or an empty folder. Folders that still contain
 // anything are refused with Invalid("only empty folders can be deleted");
 // missing paths yield NotFound("file not found") and the root itself
-// Invalid("cannot delete the vault root").
+// Invalid("cannot delete the vault root"). The file's current content is kept
+// in the history first (see SetKeeper).
 //
 // Deliberate difference from the Python backend: a folder whose only content
 // is Finder's .DS_Store counts as empty, because the app never shows it.
 func (v *Vault) Delete(rel string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	p, err := v.Resolve(rel)
 	if err != nil {
 		return err
@@ -188,6 +250,10 @@ func (v *Vault) Delete(rel string) error {
 		}
 		return v.remove(p)
 	case err == nil && info.Mode().IsRegular():
+		if err := v.keep(v.mustRel(p)); err != nil {
+			return err
+		}
+		delete(v.drafts, p)
 		return v.remove(p)
 	default:
 		return NotFound("file not found")
@@ -215,6 +281,8 @@ func (v *Vault) Upload(folder, filename string, data []byte) (string, error) {
 		suffix = suffix[:12] // ASCII only after the replacement above
 	}
 	suffix = strings.ToLower(suffix)
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	dir, err := v.Resolve(folder)
 	if err != nil {
 		return "", err
@@ -223,17 +291,22 @@ func (v *Vault) Upload(folder, filename string, data []byte) (string, error) {
 		return "", err
 	}
 	candidate := filepath.Join(dir, stem+suffix)
-	for v.exists(candidate) {
+	for {
+		if !v.exists(candidate) {
+			err := v.atomicWrite(candidate, data, nil)
+			if err == nil {
+				return v.mustRel(candidate), nil
+			}
+			if !errors.Is(err, errChanged) {
+				return "", err
+			}
+		}
 		token := make([]byte, 3)
 		if _, err := rand.Read(token); err != nil {
 			return "", err
 		}
 		candidate = filepath.Join(dir, stem+"-"+hex.EncodeToString(token)+suffix)
 	}
-	if err := v.atomicWrite(candidate, data); err != nil {
-		return "", err
-	}
-	return v.mustRel(candidate), nil
 }
 
 // splitExt is posixpath.splitext for a bare file name: the extension starts
