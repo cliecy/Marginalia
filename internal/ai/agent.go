@@ -112,10 +112,11 @@ type Proposal struct {
 
 // AgentRequest is the body of POST /api/ai/agent.
 type AgentRequest struct {
-	Model string   // "" selects the client's default model
-	Task  string   // what to do, in natural language
-	Chats []string // chats to distil, already cleaned with vault.Clean
-	Path  string   // the note open in the editor ("" = none); ranked first in the context
+	Model     string   // "" selects the client's default model
+	Task      string   // what to do, in natural language
+	Chats     []string // chats to distil, already cleaned with vault.Clean
+	Path      string   // the note open in the editor ("" = none); ranked first in the context
+	SessionID string   // optional session id for gateway affinity & prompt_cache_key
 }
 
 // RunAgent plans and drafts a changeset for req.Task and reports progress
@@ -123,15 +124,19 @@ type AgentRequest struct {
 // EventProposal for the user to review and pass to ApplyChangeset.
 //
 // The run makes one planning request (PlanPrompt) and one writing request
-// (WritePrompt) per note to create or update. Events, in order: EventStatus,
-// EventPlan, then per operation an EventStatus before each note is written
-// and an EventProposal for each change kept, and finally EventDone. Planned
-// operations are dropped when their op is unknown, their path (or move
-// destination) is invalid, a chat or the conventions file, when a move
-// source or delete target does not exist, when a note would be written to a
-// non-note path, or when a rewrite leaves a note unchanged; create and update
-// are corrected to match whether the note exists. Only the first
-// MaxAgentOperations operations are considered.
+// (WritePrompt) per note to create or update. Both phases share an identical
+// system message (AgentSystemPrompt, today's date, dataNote, AGENTS.md and
+// the source chats) and a single session ID so Magpie and upstream LLM prompt
+// caches reuse the heavy shared prefix from planning across every write call.
+//
+// Events, in order: EventStatus, EventPlan, then per operation an EventStatus
+// before each note is written and an EventProposal for each change kept, and
+// finally EventDone. Planned operations are dropped when their op is unknown,
+// their path (or move destination) is invalid, a chat or the conventions file,
+// when a move source or delete target does not exist, when a note would be
+// written to a non-note path, or when a rewrite leaves a note unchanged;
+// create and update are corrected to match whether the note exists. Only the
+// first MaxAgentOperations operations are considered.
 //
 // budget is the context size in characters (config AISettings.VaultCharBudget);
 // with chats to distil, half of it goes to the chats and half to the vault.
@@ -141,6 +146,11 @@ type AgentRequest struct {
 // when the client went away), or of reading the vault. Events already
 // emitted stay valid; the HTTP layer reports the error with ErrorEvent.
 func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, req AgentRequest, emit func(Event) error) error {
+	if req.SessionID != "" {
+		ctx = WithSession(ctx, req.SessionID)
+	} else if SessionFromContext(ctx) == "" {
+		ctx = WithSession(ctx, newSessionID("marginalia-agent"))
+	}
 	chats := req.Chats
 	if chats == nil {
 		chats = []string{}
@@ -164,15 +174,21 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 	if req.Path != "" {
 		focus = []string{req.Path}
 	}
-	shared := "今天是 " + today() + "。\n" + dataNote + "\n\n## 知识库约定\n" + clip(rules, conventionsAgentLimit) +
-		"\n\n## 笔记库\n" + VaultContext(v, contextBudget, focus, req.Task, true)
+
+	// Put everything shared between planning and every write call into the
+	// system prompt so Magpie's system cache breakpoint caches conventions and
+	// source chats once during planning and reuses them on every write.
+	agentSystem := AgentSystemPrompt + "\n\n今天是 " + today() + "。\n" + dataNote +
+		"\n\n## 知识库约定\n" + clip(rules, conventionsAgentLimit)
 	if sources != "" {
-		shared += "\n\n## 待整理的原始对话\n" + sources
+		agentSystem += "\n\n## 待整理的原始对话\n" + sources
 	}
 
 	planText, err := llm.Complete(ctx, req.Model, []Message{
-		{Role: RoleSystem, Content: PlanPrompt},
-		{Role: RoleUser, Content: shared + "\n\n## 任务\n" + req.Task},
+		{Role: RoleSystem, Content: agentSystem},
+		{Role: RoleUser, Content: PlanPrompt +
+			"\n\n## 笔记库\n" + VaultContext(v, contextBudget, focus, req.Task, true) +
+			"\n\n## 任务\n" + req.Task},
 	})
 	if err != nil {
 		return err
@@ -197,12 +213,9 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 		overview.WriteString("- " + pyyaml.Str(op.Value("op")) + " " + pyyaml.Str(op.Value("path")))
 	}
 
-	// The writer sees the conventions, the plan and the chats being distilled —
-	// not the vault map: it writes one note the planner already chose.
-	writer := "今天是 " + today() + "。\n" + dataNote + "\n\n## 知识库约定\n" + clip(rules, conventionsAgentLimit) + overview.String()
-	if sources != "" {
-		writer += "\n\n## 待整理的原始对话\n" + sources
-	}
+	// The writer shares agentSystem (conventions + chats) with the planner
+	// without carrying the vault map: it writes the one note the planner chose.
+	writePrefix := WritePrompt + overview.String()
 
 	for index, op := range operations[:min(len(operations), MaxAgentOperations)] {
 		proposal, err := propose(v, op)
@@ -231,8 +244,8 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 			}
 			instructions := pyyaml.Str(pyyaml.Or(op.Value("instructions"), get(op, "reason", "")))
 			answer, err := llm.Complete(ctx, req.Model, []Message{
-				{Role: RoleSystem, Content: WritePrompt},
-				{Role: RoleUser, Content: writer +
+				{Role: RoleSystem, Content: agentSystem},
+				{Role: RoleUser, Content: writePrefix +
 					"\n\n## 你要写的笔记：" + proposal.Path + "\n要求：" + instructions + "\n\n" + existing},
 			})
 			if err != nil {

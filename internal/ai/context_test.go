@@ -164,40 +164,49 @@ func TestBuildChatMessagesScopes(t *testing.T) {
 		t.Errorf("system = %q", msgs[0].Content)
 	}
 
-	// "" behaves like "note": with a path, the map plus that note.
+	// "" behaves like "note": static system prompt (no note content/selection),
+	// with the map, open note and selection attached to the latest user turn.
 	msgs, err = BuildChatMessages(v, 1<<20, history, "", "small.md", strings.Repeat("选", selectionLimit+1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	system := msgs[0].Content
+	if !strings.Contains(system, dataNote) || strings.Contains(system, "small.md") || strings.Contains(system, "<selection>") {
+		t.Errorf("system should stay static without per-note/selection data:\n%s", system)
+	}
+	userCtx := msgs[1].Content
 	for _, part := range []string{
-		dataNote,
 		"# 笔记库索引（共 5 篇，路径、标题与摘要；需要更多笔记的全文时请用户切换到「整个知识库」）\n- big.md",
 		"用户当前打开的笔记：\n<note path=\"small.md\">\n" + strings.Repeat("s", 59) + "\n</note>",
 		"用户在笔记中选中的文本：\n<selection>\n" + strings.Repeat("选", selectionLimit) + "\n…（已截断）\n</selection>",
+		"\n\nneedle",
 	} {
-		if !strings.Contains(system, part) {
-			t.Errorf("note scope lacks %q", part[:min(len(part), 80)])
+		if !strings.Contains(userCtx, part) {
+			t.Errorf("note scope user message lacks %q", part[:min(len(part), 80)])
 		}
 	}
-	if strings.Contains(system, "Chats/c.md") {
+	if strings.Contains(userCtx, "Chats/c.md") {
 		t.Error("note scope index lists chats")
 	}
 
-	// "vault": the last message is the search query (the assistant's "yes"
-	// matches nothing, so no note body joins the map).
+	// "vault": static system prompt identical to ScopeNote; the last message
+	// is the search query (the assistant's "yes" matches nothing, so no note
+	// body joins the map).
 	msgs, err = BuildChatMessages(v, 1<<20, history, ScopeVault, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(included(msgs[0].Content), " "); got != "" {
+	if msgs[0].Content != system {
+		t.Errorf("ScopeVault and ScopeNote system prompts should be identical")
+	}
+	if got := strings.Join(included(msgs[1].Content), " "); got != "" {
 		t.Errorf("vault scope included %q", got)
 	}
 	msgs, err = BuildChatMessages(v, 1<<20, history[:1], ScopeVault, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(included(msgs[0].Content), " "); got != "big.md copilot/p.md" {
+	if got := strings.Join(included(msgs[1].Content), " "); got != "big.md copilot/p.md" {
 		t.Errorf("vault scope with query included %q", got)
 	}
 
@@ -207,6 +216,7 @@ func TestBuildChatMessagesScopes(t *testing.T) {
 }
 
 func TestConventionsInChat(t *testing.T) {
+	freezeClock(t, time.Date(2026, 1, 2, 12, 0, 0, 0, time.Local))
 	long := strings.Repeat("约", conventionsChatLimit+5)
 	v, err := vault.New(vaulttest.Strings(t, map[string]string{knowledge.ConventionsFile: long}))
 	if err != nil {
@@ -220,8 +230,12 @@ func TestConventionsInChat(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "知识库约定（AGENTS.md）：\n" + strings.Repeat("约", conventionsChatLimit) + "\n…（已截断）"
-	if !strings.HasSuffix(msgs[0].Content, want) {
+	if !strings.Contains(msgs[0].Content, want) {
 		t.Errorf("conventions not clipped to %d characters", conventionsChatLimit)
+	}
+	// Conventions precede the daily date so the prefix stays valid across midnight.
+	if strings.Index(msgs[0].Content, want) > strings.Index(msgs[0].Content, "今天是 2026-01-02。") {
+		t.Errorf("conventions should appear before today's date in system prompt")
 	}
 	empty, _ := vault.New(t.TempDir())
 	if Conventions(empty) != "" {

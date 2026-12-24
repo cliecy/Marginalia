@@ -47,15 +47,15 @@ func planServer(t *testing.T, plan string) *fakeOpenAI {
 			return
 		}
 		var answer string
-		switch body.Messages[0].Content {
-		case PlanPrompt:
+		switch {
+		case strings.HasPrefix(body.Messages[1].Content, PlanPrompt):
 			answer = "计划如下：\n```json\n" + plan + "\n```"
-		case WritePrompt:
+		case strings.HasPrefix(body.Messages[1].Content, WritePrompt):
 			_, note, _ := strings.Cut(body.Messages[1].Content, "## 你要写的笔记：")
 			note, _, _ = strings.Cut(note, "\n")
 			answer = "```markdown\n# " + note + "\n\nwritten by AI\n```"
 		default:
-			http.Error(w, "unexpected system prompt", http.StatusBadRequest)
+			http.Error(w, "unexpected phase prompt", http.StatusBadRequest)
 			return
 		}
 		for runes := []rune(answer); len(runes) > 0; {
@@ -153,15 +153,34 @@ func TestAgentEndToEnd(t *testing.T) {
 	if len(reqs) != 3 {
 		t.Fatalf("%d model requests, want 3 (plan + 2 notes)", len(reqs))
 	}
-	for _, r := range reqs {
+	sessionID := reqs[0].SessionID
+	if !strings.HasPrefix(sessionID, "marginalia-agent-") {
+		t.Errorf("agent X-Session-Id = %q, want marginalia-agent-*", sessionID)
+	}
+	sharedSys := reqs[0].Body.Messages[0].Content
+	for i, r := range reqs {
 		if r.Body.Model != "group/default" || !r.Body.Stream || r.Auth != "Bearer magpie" {
-			t.Errorf("request model %q stream %v auth %q", r.Body.Model, r.Body.Stream, r.Auth)
+			t.Errorf("request %d model %q stream %v auth %q", i, r.Body.Model, r.Body.Stream, r.Auth)
+		}
+		if r.SessionID != sessionID || r.Body.PromptCacheKey != sessionID {
+			t.Errorf("request %d session %q / cache_key %q != %q", i, r.SessionID, r.Body.PromptCacheKey, sessionID)
+		}
+		if r.Body.Messages[0].Content != sharedSys {
+			t.Errorf("request %d system prompt differs from plan system prompt", i)
+		}
+	}
+	for _, part := range []string{
+		AgentSystemPrompt, "今天是 2026-10-27。", "## 知识库约定\n# 约定",
+		"## 待整理的原始对话\n" + `<chat path="` + chat + `">`,
+	} {
+		if !strings.Contains(sharedSys, part) {
+			t.Errorf("shared system prompt lacks %q", part)
 		}
 	}
 	planUser := reqs[0].Body.Messages[1].Content
 	for _, part := range []string{
-		"今天是 2026-10-27。", "## 知识库约定\n# 约定", "## 笔记库\n", "# 笔记库索引（共 7 篇，路径、标题与摘要）",
-		`<note path="Knowledge/b.md">`, "## 待整理的原始对话\n" + `<chat path="` + chat + `">`, "## 任务\n整理",
+		PlanPrompt, "## 笔记库\n", "# 笔记库索引（共 7 篇，路径、标题与摘要）",
+		`<note path="Knowledge/b.md">`, "## 任务\n整理",
 	} {
 		if !strings.Contains(planUser, part) {
 			t.Errorf("plan request lacks %q", part)
@@ -173,9 +192,9 @@ func TestAgentEndToEnd(t *testing.T) {
 	}
 	writeUser := reqs[1].Body.Messages[1].Content
 	for _, part := range []string{
+		WritePrompt,
 		"## 本次整体任务\n整理\n\n## 本次修改计划\n整理 B\n- update Knowledge/b.md\n- create Knowledge/new.md\n- move Inbox/a.md\n- delete Inbox/old.md",
 		"## 你要写的笔记：Knowledge/b.md\n要求：加入对话内容\n\n## 这篇笔记的当前内容\n" + `<note path="Knowledge/b.md">` + "\n# B\n\nold text\n</note>",
-		"## 待整理的原始对话\n" + `<chat path="` + chat + `">`,
 	} {
 		if !strings.Contains(writeUser, part) {
 			t.Errorf("write request lacks %q", part)
@@ -183,7 +202,7 @@ func TestAgentEndToEnd(t *testing.T) {
 	}
 	// The writer does not carry the vault map: it writes the one note the
 	// planner already chose.
-	if strings.Contains(writeUser, "## 笔记库索引") {
+	if strings.Contains(writeUser, "# 笔记库索引") || strings.Contains(sharedSys, "# 笔记库索引") {
 		t.Error("write request carries the vault map")
 	}
 	if !strings.HasSuffix(reqs[2].Body.Messages[1].Content, "要求：新主题\n\n## 这是一篇新笔记") {

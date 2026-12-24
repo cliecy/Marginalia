@@ -93,6 +93,12 @@ const writePref = (key, value) => {
 
 const oneLine = (text) => String(text || "").replace(/\s+/g, " ").trim();
 
+/** Stable per-conversation identifier sent to /api/ai/chat for prompt cache affinity. */
+const newSessionID = () =>
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+
 /** "2026-10-20 10:30" and ISO strings → "3 天前" (WebKit cannot parse the space form). */
 const when = (value) => timeAgo(String(value || "").replace(" ", "T")) || String(value || "").slice(0, 16);
 
@@ -489,6 +495,7 @@ export default function AIPanel({
   const chatRef = useRef(chat);
   const busyRef = useRef(false);
   const session = useRef(0);
+  const chatSessionId = useRef(newSessionID());
   const abort = useRef(null);
   const saving = useRef(Promise.resolve());
   const scroller = useRef(null);
@@ -670,6 +677,7 @@ export default function AIPanel({
           path,
           selection: selection || null,
           tools: toolsEnabled,
+          session_id: chatSessionId.current,
           messages: base.map(({ role, content }) => ({ role, content })),
         },
         (event) => {
@@ -863,6 +871,7 @@ export default function AIPanel({
   const newChat = () => {
     stop();
     session.current += 1;
+    chatSessionId.current = newSessionID();
     setBusyState(false);
     commit([]);
     setChatState(EMPTY_CHAT);
@@ -873,6 +882,7 @@ export default function AIPanel({
   const loadChat = async (chatPath) => {
     stop();
     const id = ++session.current;
+    chatSessionId.current = newSessionID();
     setBusyState(false);
     setHistoryOpen(false);
     setLoadingChat(true);

@@ -25,6 +25,7 @@ type fakeOpenAI struct {
 	replies  []string
 	status   int
 	requests []map[string]any
+	headers  []http.Header
 	gate     chan struct{}
 	chatFn   func(w http.ResponseWriter, r *http.Request, body map[string]any)
 }
@@ -51,6 +52,7 @@ func (f *fakeOpenAI) serve(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
 	f.requests = append(f.requests, body)
+	f.headers = append(f.headers, r.Header.Clone())
 	status, gate, chatFn := f.status, f.gate, f.chatFn
 	reply := ""
 	if chatFn == nil && len(f.replies) > 0 {
@@ -159,8 +161,10 @@ func TestChatStreamsOverTCPAndFlushesEachEvent(t *testing.T) {
 
 	sent := ai.lastRequest()
 	msgs := sent["messages"].([]any)
+	sysContent := msgs[0].(map[string]any)["content"].(string)
+	userContent := msgs[1].(map[string]any)["content"].(string)
 	if sent["model"] != "m1" || sent["stream"] != true || msgs[0].(map[string]any)["role"] != "system" ||
-		!strings.Contains(msgs[0].(map[string]any)["content"].(string), "A.md") {
+		strings.Contains(sysContent, "A.md") || !strings.Contains(userContent, "A.md") {
 		t.Fatalf("model request = %v", sent)
 	}
 }
@@ -440,5 +444,71 @@ func TestChatToolCallingStreamsProposalsAndApplies(t *testing.T) {
 	meta := loadedChat["meta"].(map[string]any)
 	if meta["status"] != "inbox" {
 		t.Fatalf("chat status = %v, want inbox", meta["status"])
+	}
+}
+
+func TestChatSessionKeepsStablePrefixAndHeadersAcrossTurns(t *testing.T) {
+	ai := newFakeOpenAI(t, "第一轮回答", "第二轮回答")
+	f := aiFixture(t, ai)
+	c := f.loggedIn()
+
+	// Turn 1: open note A.md with selection and explicit session_id.
+	res1 := c.do("POST", "/api/ai/chat", jsonMap{
+		"messages":   []jsonMap{{"role": "user", "content": "解释一下"}},
+		"scope":      "note",
+		"path":       "A.md",
+		"selection":  "第一段",
+		"session_id": "ui-sess-001",
+	})
+	expect(t, res1, 200)
+
+	// Edit A.md between turns (simulating typing or applying an AI proposal).
+	note := decode[jsonMap](t, c.do("GET", "/api/note?path=A.md", nil))
+	expect(t, c.do("PUT", "/api/note", jsonMap{
+		"path":      "A.md",
+		"content":   "# A\n\n已更新的正文\n",
+		"base_etag": note["etag"],
+	}), 200)
+
+	// Turn 2: same session_id, selection cleared as AIPanel does after turn 1.
+	res2 := c.do("POST", "/api/ai/chat", jsonMap{
+		"messages": []jsonMap{
+			{"role": "user", "content": "解释一下"},
+			{"role": "assistant", "content": "第一轮回答"},
+			{"role": "user", "content": "看下改完后的内容"},
+		},
+		"scope":      "note",
+		"path":       "A.md",
+		"session_id": "ui-sess-001",
+	})
+	expect(t, res2, 200)
+
+	ai.mu.Lock()
+	defer ai.mu.Unlock()
+	if len(ai.requests) != 2 || len(ai.headers) != 2 {
+		t.Fatalf("got %d requests / %d headers, want 2", len(ai.requests), len(ai.headers))
+	}
+	for i := range 2 {
+		if got := ai.headers[i].Get("X-Session-Id"); got != "ui-sess-001" {
+			t.Errorf("turn %d X-Session-Id = %q, want ui-sess-001", i+1, got)
+		}
+		if got := ai.requests[i]["prompt_cache_key"]; got != "ui-sess-001" {
+			t.Errorf("turn %d prompt_cache_key = %v, want ui-sess-001", i+1, got)
+		}
+	}
+
+	msgs1 := ai.requests[0]["messages"].([]any)
+	msgs2 := ai.requests[1]["messages"].([]any)
+	// System message and turn 1 user message (including original A.md + selection) stay byte-identical.
+	if msgs1[0].(map[string]any)["content"] != msgs2[0].(map[string]any)["content"] {
+		t.Errorf("system prompt changed between turns")
+	}
+	if msgs1[1].(map[string]any)["content"] != msgs2[1].(map[string]any)["content"] {
+		t.Errorf("turn 1 user message changed between turns")
+	}
+	// Turn 2 user message carries only the updated A.md delta.
+	turn2User := msgs2[3].(map[string]any)["content"].(string)
+	if !strings.Contains(turn2User, "已更新的正文") || !strings.Contains(turn2User, "看下改完后的内容") {
+		t.Errorf("turn 2 user message missing updated note delta:\n%s", turn2User)
 	}
 }

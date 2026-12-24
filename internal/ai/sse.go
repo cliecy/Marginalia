@@ -13,6 +13,50 @@ import (
 // maxStreamLine bounds a single line of a completion stream.
 const maxStreamLine = 16 << 20
 
+// streamUsage decodes token usage reported by OpenAI-compatible and Magpie
+// completion streams (either OpenAI prompt_tokens_details.cached_tokens or
+// Anthropic-style cache_read_input_tokens / cache_creation_input_tokens).
+type streamUsage struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	InputTokens         int `json:"input_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	OutputTokens        int `json:"output_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+}
+
+func (u *streamUsage) toUsage() Usage {
+	if u == nil {
+		return Usage{}
+	}
+	cached := u.CacheReadInputTokens
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > cached {
+		cached = u.PromptTokensDetails.CachedTokens
+	}
+	write := u.CacheCreationInputTokens
+	prompt := u.PromptTokens
+	if prompt == 0 && u.InputTokens > 0 {
+		// Anthropic reports uncached input_tokens separately from cached reads/writes.
+		prompt = u.InputTokens + cached + write
+	}
+	if prompt < cached {
+		prompt = cached
+	}
+	completion := u.CompletionTokens
+	if completion == 0 {
+		completion = u.OutputTokens
+	}
+	return Usage{
+		PromptTokens:     prompt,
+		CompletionTokens: completion,
+		CachedTokens:     cached,
+		CacheWriteTokens: write,
+	}
+}
+
 // streamChunk is the part of a chat.completion.chunk the client reads.
 type streamChunk struct {
 	Choices []struct {
@@ -20,6 +64,7 @@ type streamChunk struct {
 			Content any `json:"content"`
 		} `json:"delta"`
 	} `json:"choices"`
+	Usage *streamUsage    `json:"usage"`
 	Error json.RawMessage `json:"error"`
 }
 type turnStreamChunk struct {
@@ -38,6 +83,7 @@ type turnStreamChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *streamUsage    `json:"usage"`
 	Error json.RawMessage `json:"error"`
 }
 
@@ -52,7 +98,13 @@ type turnStreamChunk struct {
 // Errors from onDelta are returned unchanged; read errors go through
 // readErr, which turns them into user-facing errors.
 func readStream(body io.Reader, onDelta func(string) error, readErr func(error) error) error {
-	return scanSSE(body, readErr, func(data string) error {
+	_, err := readStreamUsage(body, onDelta, readErr)
+	return err
+}
+
+func readStreamUsage(body io.Reader, onDelta func(string) error, readErr func(error) error) (Usage, error) {
+	var usage Usage
+	err := scanSSE(body, readErr, func(data string) error {
 		var chunk streamChunk
 		if json.Unmarshal([]byte(data), &chunk) != nil {
 			return nil
@@ -61,6 +113,9 @@ func readStream(body io.Reader, onDelta func(string) error, readErr func(error) 
 			if msg := streamError(chunk.Error); msg != "" {
 				return &Error{Message: "AI 返回错误：" + msg}
 			}
+		}
+		if chunk.Usage != nil {
+			usage = chunk.Usage.toUsage()
 		}
 		for _, choice := range chunk.Choices {
 			if delta, ok := choice.Delta.Content.(string); ok && delta != "" {
@@ -71,6 +126,7 @@ func readStream(body io.Reader, onDelta func(string) error, readErr func(error) 
 		}
 		return nil
 	})
+	return usage, err
 }
 
 // readTurnStream parses an OpenAI SSE completion stream that may include both
@@ -80,6 +136,7 @@ func readTurnStream(body io.Reader, onDelta func(string) error, readErr func(err
 	var calls []ToolCall
 	var seen []bool
 	var finishReason string
+	var usage Usage
 
 	err := scanSSE(body, readErr, func(data string) error {
 		var chunk turnStreamChunk
@@ -90,6 +147,9 @@ func readTurnStream(body io.Reader, onDelta func(string) error, readErr func(err
 			if msg := streamError(chunk.Error); msg != "" {
 				return &Error{Message: "AI 返回错误：" + msg}
 			}
+		}
+		if chunk.Usage != nil {
+			usage = chunk.Usage.toUsage()
 		}
 		for _, choice := range chunk.Choices {
 			if delta, ok := choice.Delta.Content.(string); ok && delta != "" {
@@ -140,6 +200,7 @@ func readTurnStream(body io.Reader, onDelta func(string) error, readErr func(err
 		Content:      content.String(),
 		ToolCalls:    compact,
 		FinishReason: finishReason,
+		Usage:        usage,
 	}, err
 }
 
