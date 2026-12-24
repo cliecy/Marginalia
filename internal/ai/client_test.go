@@ -33,8 +33,8 @@ type fakeOpenAI struct {
 }
 
 type fakeRequest struct {
-	Method, Path, Auth, ContentType, UserAgent string
-	Body                                       chatRequest
+	Method, Path, Auth, ContentType, UserAgent, SessionID string
+	Body                                                  chatRequest
 }
 
 func newFakeOpenAI(t *testing.T) *fakeOpenAI {
@@ -49,6 +49,7 @@ func (f *fakeOpenAI) serve(w http.ResponseWriter, r *http.Request) {
 	rec := fakeRequest{
 		Method: r.Method, Path: r.URL.Path, Auth: r.Header.Get("Authorization"),
 		ContentType: r.Header.Get("Content-Type"), UserAgent: r.Header.Get("User-Agent"),
+		SessionID: r.Header.Get("X-Session-Id"),
 	}
 	if r.Method == http.MethodPost {
 		if err := json.NewDecoder(r.Body).Decode(&rec.Body); err != nil {
@@ -644,5 +645,92 @@ func TestStreamTurnParsesToolCallsAndText(t *testing.T) {
 	}
 	if rawBody["model"] != "m1" || rawBody["stream"] != true || rawBody["tools"] == nil {
 		t.Errorf("request body = %+v", rawBody)
+	}
+}
+
+func TestStreamSessionHeadersAndCacheKeyFallback(t *testing.T) {
+	f := newFakeOpenAI(t)
+	var gotHeaders []string
+	var gotKeys []string
+	f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotHeaders = append(gotHeaders, r.Header.Get("X-Session-Id"))
+		key, _ := body["prompt_cache_key"].(string)
+		gotKeys = append(gotKeys, key)
+		if key != "" && len(gotKeys) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"message":"Unknown field: prompt_cache_key"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, deltaEvent("ok"))
+		writeSSE(w, `data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":900}}}`+"\n\n")
+		writeSSE(w, "data: [DONE]\n\n")
+	})
+
+	c := f.client("magpie")
+	ctx := WithSession(context.Background(), "sess-abc-123")
+	res, err := c.StreamTurn(ctx, "m1", []ToolMessage{textToolMessage(RoleUser, "hi")}, nil, nil)
+	if err != nil {
+		t.Fatalf("StreamTurn error: %v", err)
+	}
+	if res.Content != "ok" {
+		t.Errorf("content = %q", res.Content)
+	}
+	if res.Usage.PromptTokens != 1000 || res.Usage.CachedTokens != 900 || res.Usage.CompletionTokens != 50 {
+		t.Errorf("usage = %+v", res.Usage)
+	}
+	// First attempt sent prompt_cache_key and fell back; second attempt kept X-Session-Id without prompt_cache_key.
+	if !reflect.DeepEqual(gotHeaders, []string{"sess-abc-123", "sess-abc-123"}) {
+		t.Errorf("X-Session-Id headers = %q", gotHeaders)
+	}
+	if !reflect.DeepEqual(gotKeys, []string{"sess-abc-123", ""}) {
+		t.Errorf("prompt_cache_key = %q", gotKeys)
+	}
+
+	// Subsequent call remembers rejectsCacheKey and omits prompt_cache_key immediately.
+	if _, err := c.StreamTurn(ctx, "m1", []ToolMessage{textToolMessage(RoleUser, "hi2")}, nil, nil); err != nil {
+		t.Fatalf("second StreamTurn error: %v", err)
+	}
+	if !reflect.DeepEqual(gotKeys, []string{"sess-abc-123", "", ""}) {
+		t.Errorf("after learning, prompt_cache_key = %q", gotKeys)
+	}
+}
+
+func TestStreamUsageAnthropicStyle(t *testing.T) {
+	f := newFakeOpenAI(t)
+	f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(w, deltaEvent("hi"))
+		writeSSE(w, `data: {"choices":[],"usage":{"input_tokens":100,"cache_read_input_tokens":800,"cache_creation_input_tokens":200,"output_tokens":40}}`+"\n\n")
+		writeSSE(w, "data: [DONE]\n\n")
+	})
+
+	res, err := f.client("magpie").StreamTurn(context.Background(), "claude", []ToolMessage{textToolMessage(RoleUser, "hi")}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Usage.PromptTokens != 1100 || res.Usage.CachedTokens != 800 || res.Usage.CacheWriteTokens != 200 || res.Usage.CompletionTokens != 40 {
+		t.Errorf("usage = %+v", res.Usage)
+	}
+}
+
+func TestSanitizeSessionID(t *testing.T) {
+	if got := sanitizeSessionID("  abc-123_XYZ  "); got != "abc-123_XYZ" {
+		t.Errorf("got %q", got)
+	}
+	if got := sanitizeSessionID("  \t  "); got != "" {
+		t.Errorf("blank got %q", got)
+	}
+	// Non-ASCII, whitespace, control characters or >64 bytes are hashed deterministically.
+	a := sanitizeSessionID("中文\r\nInject: 1")
+	b := sanitizeSessionID("中文\r\nInject: 1")
+	if a != b || !strings.HasPrefix(a, "marginalia-") || len(a) > 64 {
+		t.Errorf("sanitized = %q", a)
+	}
+	long := sanitizeSessionID(strings.Repeat("a", 80))
+	if !strings.HasPrefix(long, "marginalia-") || len(long) > 64 {
+		t.Errorf("long sanitized = %q", long)
 	}
 }

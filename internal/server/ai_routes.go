@@ -108,7 +108,7 @@ func (es *eventStream) flush() error {
 
 var errStreamClosed = errors.New("event stream closed")
 
-// POST /api/ai/chat {model, messages, scope="note", path?, selection?, tools?}:
+// POST /api/ai/chat {model, messages, scope="note", path?, selection?, tools?, session_id?}:
 // streams {"delta"} / {"status"} / {"proposal"} events, then {"done": true} or {"error"}.
 func (s *Server) chat(w http.ResponseWriter, r *http.Request, st *state) error {
 	var body struct {
@@ -118,6 +118,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, st *state) error {
 		Path      *string       `json:"path"`
 		Selection *string       `json:"selection"`
 		Tools     *bool         `json:"tools"`
+		SessionID *string       `json:"session_id"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		return err
@@ -136,6 +137,8 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, st *state) error {
 		Path:      deref(body.Path),
 		Selection: deref(body.Selection),
 		Tools:     body.Tools,
+		SessionID: deref(body.SessionID),
+		Sessions:  st.sessions,
 	})
 	if err != nil {
 		return err // before any event, as in Python (e.g. 404 for a missing note)
@@ -155,14 +158,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, st *state) error {
 	return nil
 }
 
-// POST /api/ai/agent {model, task, chats=[], path?}: plans and drafts a
-// changeset, streaming agent events (status, plan, proposal…, done | error).
+// POST /api/ai/agent {model, task, chats=[], path?, session_id?}: plans and
+// drafts a changeset, streaming agent events (status, plan, proposal…, done | error).
 func (s *Server) agent(w http.ResponseWriter, r *http.Request, st *state) error {
 	var body struct {
-		Model string   `json:"model"`
-		Task  *string  `json:"task"`
-		Chats []string `json:"chats"`
-		Path  *string  `json:"path"`
+		Model     string   `json:"model"`
+		Task      *string  `json:"task"`
+		Chats     []string `json:"chats"`
+		Path      *string  `json:"path"`
+		SessionID *string  `json:"session_id"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		return err
@@ -183,7 +187,7 @@ func (s *Server) agent(w http.ResponseWriter, r *http.Request, st *state) error 
 	}
 	ctx := r.Context()
 	events := startEvents(w)
-	req := ai.AgentRequest{Model: body.Model, Task: *body.Task, Chats: chatPaths, Path: deref(body.Path)}
+	req := ai.AgentRequest{Model: body.Model, Task: *body.Task, Chats: chatPaths, Path: deref(body.Path), SessionID: deref(body.SessionID)}
 	err := ai.RunAgent(ctx, st.ai, st.vault, st.settings.AI.VaultCharBudget, req, func(e ai.Event) error {
 		return events.send(e)
 	})

@@ -599,7 +599,8 @@
                   "scope": { "type": "string", "enum": ["none", "note", "vault"], "default": "note", "description": "none 不带上下文；note 带上当前笔记；vault 带上整个知识库的索引与相关笔记" },
                   "path": { "type": ["string", "null"], "description": "当前笔记（scope 为 note 或 vault 时）" },
                   "selection": { "type": ["string", "null"], "description": "当前笔记中选中的文字" },
-                  "tools": { "type": ["boolean", "null"], "description": "是否启用内置知识库读写工具；省略时在 scope 非 none 时启用" }
+                  "tools": { "type": ["boolean", "null"], "description": "是否启用内置知识库读写工具；省略时在 scope 非 none 时启用" },
+                  "session_id": { "type": ["string", "null"], "description": "可选：对话会话 ID，用于保持多轮上下文前缀稳定与网关（如 Magpie）缓存亲和" }
                 }
               }
             }
@@ -640,7 +641,8 @@
                   "model": { "type": "string", "default": "", "description": "模型 id；空字符串使用默认模型" },
                   "task": { "type": "string", "maxLength": 20000, "description": "要做什么，例如「把收件箱里的对话沉淀为笔记」" },
                   "chats": { "type": "array", "items": { "type": "string" }, "default": [], "description": "作为素材的对话路径（Chats/…）" },
-                  "path": { "type": ["string", "null"], "description": "当前笔记" }
+                  "path": { "type": ["string", "null"], "description": "当前笔记" },
+                  "session_id": { "type": ["string", "null"], "description": "可选：任务会话 ID，用于保持计划与撰写阶段在网关（如 Magpie）的缓存亲和" }
                 }
               }
             }

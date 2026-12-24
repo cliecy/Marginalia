@@ -175,43 +175,87 @@ func VaultContext(v *vault.Vault, budget int, focus []string, query string, incl
 	return out.String()
 }
 
-// BuildChatMessages assembles the messages of a chat request: one system
-// message (BaseSystem, today's date, the vault conventions and the context
-// selected by scope) followed by the user and assistant messages of history
-// (other roles are dropped). budget is the context size in characters
-// (config AISettings.VaultCharBudget).
-//
-// Scopes: ScopeNone adds no context. ScopeNote (also used for "") adds the
-// note map (chats excluded) and the full text of path; a ScopeNote request
-// without a path, and ScopeVault, add VaultContext ranked by path and by the
-// last message. Unknown scopes add no context. selection, when set, is
-// appended as the text the user selected.
-//
-// The only errors are those of reading path under ScopeNote (vault errors,
-// e.g. 404 "file not found").
-func BuildChatMessages(v *vault.Vault, budget int, history []Message, scope, path, selection string) ([]Message, error) {
+// noteMapHeader formats the vault note map with its summary header. Rich lines
+// are used up to mapRichLimit notes; larger vaults automatically switch to the
+// lean path+title format in every scope.
+func noteMapHeader(notes []knowledge.Note, includeSwitchHint bool) string {
+	rich := len(notes) <= mapRichLimit
+	kind := "只列路径与标题"
+	if rich {
+		kind = "路径、标题与摘要"
+	}
+	if includeSwitchHint {
+		kind += "；需要更多笔记的全文时请用户切换到「整个知识库」"
+	}
+	return fmt.Sprintf("# 笔记库索引（共 %d 篇，%s）\n%s", len(notes), kind, NoteMap(notes, rich))
+}
+
+// chatSystem builds the static system message for a chat conversation.
+// Ordering goes from most-static to least-static (BaseSystem, ChatToolsPrompt,
+// dataNote, AGENTS.md, today's date) and deliberately excludes per-turn
+// volatile data (note map, open note, search hits, selection) so LLM prompt
+// caches (and Magpie's system breakpoint) stay warm across turns and chats.
+func chatSystem(v *vault.Vault, scope string, toolsEnabled bool) string {
 	if scope == "" {
 		scope = ScopeNote
 	}
-	system := []string{BaseSystem, "今天是 " + today() + "。"}
-	if rules := Conventions(v); rules != "" {
-		system = append(system, fmt.Sprintf("知识库约定（%s）：\n%s", knowledge.ConventionsFile, clip(rules, conventionsChatLimit)))
+	parts := []string{BaseSystem}
+	if toolsEnabled {
+		parts = append(parts, ChatToolsPrompt)
 	}
-	switch {
-	case scope == ScopeVault || (scope == ScopeNote && path == ""):
-		query := ""
-		if len(history) > 0 {
-			query = history[len(history)-1].Content
-		}
-		var focus []string
-		if path != "" {
-			focus = []string{path}
-		}
-		system = append(system, dataNote, VaultContext(v, budget, focus, query, false))
-	case scope == ScopeNote:
-		note, err := v.ReadNote(path)
-		if err != nil {
-			return nil, err
+	if scope != ScopeNone {
+		parts = append(parts, dataNote)
+	}
+	if rules := Conventions(v); rules != "" {
+		parts = append(parts, fmt.Sprintf("知识库约定（%s）：\n%s", knowledge.ConventionsFile, clip(rules, conventionsChatLimit)))
+	}
+	parts = append(parts, "今天是 "+today()+"。")
+	return strings.Join(parts, "\n\n")
+}
+
+// turnContextInput describes the current turn's context needs and what has
+// already been sent in earlier turns of the same session.
+type turnContextInput struct {
+	scope        string
+	path         string
+	openNote     *vault.Note // pre-read when scope == ScopeNote && path != ""
+	selection    string
+	query        string
+	budget       int
+	toolsEnabled bool
+	sentMap      bool
+	sentNotes    map[string]string // path -> ETag already sent in earlier turns
+	lastPath     string            // last open note path announced to the model
+}
+
+type turnContextResult struct {
+	block     string // formatted <context>...</context> prefix, or "" when nothing changed
+	sentMap   bool
+	sentNotes map[string]string
+	lastPath  string
+}
+
+// buildTurnContext builds only the new or changed vault context for the current
+// user turn so earlier turns never have to be mutated.
+func buildTurnContext(v *vault.Vault, in turnContextInput) turnContextResult {
+	scope := in.scope
+	if scope == "" {
+		scope = ScopeNote
+	}
+	sentMap := in.sentMap
+	sentNotes := make(map[string]string, len(in.sentNotes)+4)
+	for k, val := range in.sentNotes {
+		sentNotes[k] = val
+	}
+	lastPath := in.lastPath
+
+	var sections []string
+	used := 0
+	wasSentMap := sentMap
+
+	addVaultMap := func(includeSwitchHint bool) {
+		if sentMap {
+			return
 		}
 		var notes []knowledge.Note
 		for _, n := range knowledge.VaultIndex(v) {
@@ -219,18 +263,180 @@ func BuildChatMessages(v *vault.Vault, budget int, history []Message, scope, pat
 				notes = append(notes, n)
 			}
 		}
-		system = append(system, dataNote,
-			fmt.Sprintf("# 笔记库索引（共 %d 篇，路径、标题与摘要；需要更多笔记的全文时请用户切换到「整个知识库」）\n%s", len(notes), NoteMap(notes, true)),
-			"用户当前打开的笔记：\n"+noteBlock(path, note.Content, focusNoteLimit))
-	}
-	if selection != "" {
-		system = append(system, fmt.Sprintf("用户在笔记中选中的文本：\n<selection>\n%s\n</selection>", escapeTag(clip(selection, selectionLimit), "selection")))
+		header := noteMapHeader(notes, includeSwitchHint)
+		sections = append(sections, header)
+		used += pystr.Len(header)
+		sentMap = true
 	}
 
-	messages := []Message{{Role: RoleSystem, Content: strings.Join(system, "\n\n")}}
+	addActiveNote := func(path string, note *vault.Note, checkBudget bool) {
+		if path == "" || note == nil {
+			return
+		}
+		prevETag, alreadySent := sentNotes[path]
+		switch {
+		case !alreadySent:
+			label := "用户当前打开的笔记："
+			if lastPath != "" && lastPath != path {
+				label = "用户切换到了笔记："
+			}
+			block := label + "\n" + noteBlock(path, note.Content, focusNoteLimit)
+			if !checkBudget || used+pystr.Len(block)+2 <= in.budget {
+				sections = append(sections, block)
+				used += pystr.Len(block) + 2
+				sentNotes[path] = note.ETag
+			}
+		case prevETag != note.ETag:
+			block := "用户当前打开的笔记已更新：\n" + noteBlock(path, note.Content, focusNoteLimit)
+			if !checkBudget || used+pystr.Len(block)+2 <= in.budget {
+				sections = append(sections, block)
+				used += pystr.Len(block) + 2
+				sentNotes[path] = note.ETag
+			}
+		case lastPath != path:
+			block := fmt.Sprintf("用户切换回了笔记：%s（内容未变化，见上文）。", path)
+			sections = append(sections, block)
+			used += pystr.Len(block) + 2
+		}
+		lastPath = path
+	}
+
+	switch {
+	case scope == ScopeVault || (scope == ScopeNote && in.path == ""):
+		addVaultMap(false)
+		if in.path != "" && vault.IsNote(in.path) {
+			note, err := v.ReadNote(in.path)
+			if err != nil {
+				logSkipped(in.path, err)
+			} else {
+				addActiveNote(in.path, note, true)
+			}
+		}
+		// Pre-fetch search hits on the first vault turn, or on every turn when
+		// tools are disabled. Once tools are active and the model already has
+		// the vault map from turn 1, let search_notes/read_note fetch on demand
+		// instead of dumping duplicate search matches every turn.
+		if in.query != "" && (!wasSentMap || !in.toolsEnabled) {
+			seen := map[string]bool{}
+			if in.path != "" {
+				seen[in.path] = true
+			}
+			for _, hit := range v.Search(in.query, searchContextLimit) {
+				rel := hit.Path
+				if seen[rel] || !vault.IsNote(rel) {
+					continue
+				}
+				seen[rel] = true
+				note, err := v.ReadNote(rel)
+				if err != nil {
+					logSkipped(rel, err)
+					continue
+				}
+				if sentNotes[rel] == note.ETag {
+					continue
+				}
+				block := noteBlock(rel, note.Content, hitNoteLimit)
+				if used+pystr.Len(block)+2 > in.budget {
+					continue
+				}
+				sections = append(sections, block)
+				used += pystr.Len(block) + 2
+				sentNotes[rel] = note.ETag
+			}
+		}
+	case scope == ScopeNote:
+		addVaultMap(!in.toolsEnabled)
+		addActiveNote(in.path, in.openNote, false)
+	}
+
+	if in.selection != "" {
+		sections = append(sections, fmt.Sprintf("用户在笔记中选中的文本：\n<selection>\n%s\n</selection>",
+			escapeTag(clip(in.selection, selectionLimit), "selection")))
+	}
+
+	block := ""
+	if len(sections) > 0 {
+		inner := escapeTag(strings.Join(sections, "\n\n"), "context")
+		block = "<context>\n" + inner + "\n</context>"
+	}
+	return turnContextResult{
+		block:     block,
+		sentMap:   sentMap,
+		sentNotes: sentNotes,
+		lastPath:  lastPath,
+	}
+}
+
+func attachContext(contextBlock, content string) string {
+	if contextBlock == "" {
+		return content
+	}
+	if content == "" {
+		return contextBlock
+	}
+	return contextBlock + "\n\n" + content
+}
+
+// BuildChatMessages assembles the messages of a chat request: one static system
+// message (BaseSystem, dataNote, vault conventions, today's date) followed by
+// the user and assistant messages of history (other roles are dropped), with
+// the vault context selected by scope attached to the latest user message so
+// the system prefix stays cacheable across turns.
+//
+// Scopes: ScopeNone adds no vault context. ScopeNote (also used for "") adds
+// the note map (chats excluded) and the full text of path; a ScopeNote request
+// without a path, and ScopeVault, add the note map plus focus path and search
+// hits ranked by the last message. Unknown scopes add no vault context.
+// selection, when set, is attached as the text the user selected.
+//
+// The only errors are those of reading path under ScopeNote (vault errors,
+// e.g. 404 "file not found").
+func BuildChatMessages(v *vault.Vault, budget int, history []Message, scope, path, selection string) ([]Message, error) {
+	if scope == "" {
+		scope = ScopeNote
+	}
+	var openNote *vault.Note
+	if scope == ScopeNote && path != "" {
+		var err error
+		openNote, err = v.ReadNote(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	messages := []Message{{Role: RoleSystem, Content: chatSystem(v, scope, false)}}
 	for _, m := range history {
 		if m.Role == RoleUser || m.Role == RoleAssistant {
 			messages = append(messages, Message{Role: m.Role, Content: m.Content})
+		}
+	}
+
+	query := ""
+	if len(history) > 0 {
+		query = history[len(history)-1].Content
+	}
+	ctxRes := buildTurnContext(v, turnContextInput{
+		scope:        scope,
+		path:         path,
+		openNote:     openNote,
+		selection:    selection,
+		query:        query,
+		budget:       budget,
+		toolsEnabled: false,
+	})
+	if ctxRes.block != "" {
+		// Attach to the last user message when there is one; otherwise append
+		// a user message carrying the context.
+		attached := false
+		for i := len(messages) - 1; i >= 1; i-- {
+			if messages[i].Role == RoleUser {
+				messages[i].Content = attachContext(ctxRes.block, messages[i].Content)
+				attached = true
+				break
+			}
+		}
+		if !attached {
+			messages = append(messages, Message{Role: RoleUser, Content: ctxRes.block})
 		}
 	}
 	return messages, nil

@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -263,20 +262,21 @@ func TestGoldenAgent(t *testing.T) {
 					continue
 				}
 				for j := range want.Messages {
-					// The system prompts still match Python byte for byte; the user
-					// message carries the context, whose structure intentionally
-					// diverges (tiered map, <note>/<chat> blocks, per-note clipping).
-					if j == 0 {
-						if got.Messages[j] != want.Messages[j] {
-							t.Errorf("call %d message %d:\n got %s\nwant %s", i, j,
-								firstDiff(got.Messages[j].Content, want.Messages[j].Content),
-								firstDiff(want.Messages[j].Content, got.Messages[j].Content))
-						}
-						continue
+					if got.Messages[j].Role != want.Messages[j].Role {
+						t.Errorf("call %d message %d role %q, want %q", i, j, got.Messages[j].Role, want.Messages[j].Role)
 					}
 					if got.Messages[j].Content == "" {
 						t.Errorf("call %d message %d is empty", i, j)
 					}
+				}
+				// Plan and Write share one byte-identical system prompt (conventions
+				// + source chats) for prompt caching, while the phase prompt
+				// (PlanPrompt / WritePrompt) opens the user message.
+				if i > 0 && got.Messages[0].Content != model.calls[0].Messages[0].Content {
+					t.Errorf("call %d system prompt differs from plan system prompt", i)
+				}
+				if !strings.HasPrefix(got.Messages[1].Content, want.Messages[0].Content) {
+					t.Errorf("call %d user message does not start with expected phase prompt", i)
 				}
 			}
 
@@ -403,15 +403,4 @@ func decodeJSON(t *testing.T, data []byte) any {
 func jsonEqual(t *testing.T, a, b []byte) bool {
 	t.Helper()
 	return reflect.DeepEqual(decodeJSON(t, a), decodeJSON(t, b))
-}
-
-// firstDiff returns a short window of a around the first byte where it
-// differs from b, to keep failure messages readable for long prompts.
-func firstDiff(a, b string) string {
-	i := 0
-	for i < len(a) && i < len(b) && a[i] == b[i] {
-		i++
-	}
-	start, end := max(0, i-80), min(len(a), i+120)
-	return strings.ToValidUTF8(a[start:end], "�") + " (at byte " + strconv.Itoa(i) + " of " + strconv.Itoa(len(a)) + ")"
 }

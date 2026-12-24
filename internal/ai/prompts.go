@@ -21,6 +21,12 @@ const BaseSystem = `你是用户个人知识库（一个与 Obsidian 兼容的 M
   - ` + fence + `chart：Chart.js 的 JSON 配置（type/data/options），颜色可省略。
 - 笔记可以用单独一行的 --- 分页作为幻灯片演示。`
 
+// AgentSystemPrompt is the shared system role header for both the planning and
+// writing phases of RunAgent, allowing conventions and source chats in system
+// to stay byte-identical and hit the LLM prompt cache across calls.
+const AgentSystemPrompt = `你是用户个人知识库（一个与 Obsidian 兼容的 Markdown 笔记库）的管理员。
+严格遵守知识库约定，按用户消息中的阶段指令完成任务。`
+
 // PlanPrompt is the agent's planning system prompt: Python's PLAN_PROMPT
 // after .format(index=INDEX_FILE, chats=CHATS_DIR, conventions=CONVENTIONS_FILE).
 const PlanPrompt = `你是知识库管理员。根据「任务」修改笔记库，使其成为结构清晰、互相链接、便于 AI 检索的知识图谱。

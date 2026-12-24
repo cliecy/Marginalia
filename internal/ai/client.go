@@ -12,15 +12,20 @@ package ai
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"marginalia/internal/chats"
@@ -101,14 +106,15 @@ type Options struct {
 // Client talks to an OpenAI-compatible API. It is immutable and safe for
 // concurrent use; build a new one when the settings change.
 type Client struct {
-	baseURL      string
-	apiKey       func() string
-	keyFile      string
-	defaultModel string
-	userAgent    string
-	http         *http.Client
-	models       timeouts // overridable in tests
-	stream       timeouts
+	baseURL         string
+	apiKey          func() string
+	keyFile         string
+	defaultModel    string
+	userAgent       string
+	http            *http.Client
+	models          timeouts // overridable in tests
+	stream          timeouts
+	rejectsCacheKey atomic.Bool
 }
 
 // NewClient returns a client for opts.
@@ -341,26 +347,104 @@ func textToolMessage(role, content string) ToolMessage {
 	return ToolMessage{Role: role, Content: &content}
 }
 
+// Usage holds token counts reported by an OpenAI-compatible or Magpie stream.
+type Usage struct {
+	PromptTokens     int
+	CompletionTokens int
+	CachedTokens     int
+	CacheWriteTokens int
+}
+
 // TurnResult is the accumulated output of one StreamTurn call.
 type TurnResult struct {
 	Content      string
 	ToolCalls    []ToolCall
 	FinishReason string
+	Usage        Usage
+}
+
+// sessionKey carries the conversation or agent session ID through context.
+type sessionKey struct{}
+
+// WithSession attaches a stable session identifier to ctx. Client forwards it
+// as the X-Session-Id header (used by Magpie for session grouping, sticky
+// upstream affinity and conversation IDs) and as prompt_cache_key in the
+// request body (used by Magpie, OpenAI and compatible routers for prompt-cache
+// routing). Empty or invalid identifiers leave ctx unchanged.
+func WithSession(ctx context.Context, id string) context.Context {
+	id = sanitizeSessionID(id)
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionKey{}, id)
+}
+
+// SessionFromContext returns the session identifier attached by WithSession,
+// or "" when none was set.
+func SessionFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	s, _ := ctx.Value(sessionKey{}).(string)
+	return s
+}
+
+// sanitizeSessionID normalises an arbitrary session identifier into a safe
+// printable ASCII token of at most 64 bytes (valid for HTTP headers and
+// OpenAI's prompt_cache_key).
+func sanitizeSessionID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	ascii := true
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x21 || raw[i] > 0x7e {
+			ascii = false
+			break
+		}
+	}
+	if ascii && len(raw) <= 64 {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "marginalia-" + hex.EncodeToString(sum[:16])
+}
+
+// newSessionID generates a random session identifier with the given prefix.
+func newSessionID(prefix string) string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())))
+		return prefix + "-" + hex.EncodeToString(sum[:16])
+	}
+	return prefix + "-" + hex.EncodeToString(buf[:])
 }
 
 // chatRequest is the body of POST /chat/completions.
 type chatRequest struct {
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
-	Stream   bool      `json:"stream"`
+	Model          string    `json:"model"`
+	Messages       []Message `json:"messages"`
+	Stream         bool      `json:"stream"`
+	PromptCacheKey string    `json:"prompt_cache_key,omitempty"`
 }
 
 // toolChatRequest is the body of POST /chat/completions with tool calling.
 type toolChatRequest struct {
-	Model    string        `json:"model"`
-	Messages []ToolMessage `json:"messages"`
-	Tools    []ToolDef     `json:"tools,omitempty"`
-	Stream   bool          `json:"stream"`
+	Model          string        `json:"model"`
+	Messages       []ToolMessage `json:"messages"`
+	Tools          []ToolDef     `json:"tools,omitempty"`
+	Stream         bool          `json:"stream"`
+	PromptCacheKey string        `json:"prompt_cache_key,omitempty"`
+}
+
+// cacheKeyFor returns the prompt_cache_key to send for ctx, or "" when no
+// session is attached or this upstream previously rejected prompt_cache_key.
+func (c *Client) cacheKeyFor(ctx context.Context) string {
+	if c.rejectsCacheKey.Load() {
+		return ""
+	}
+	return SessionFromContext(ctx)
 }
 
 // Stream sends a streaming chat completion and calls onDelta with every
@@ -374,10 +458,24 @@ func (c *Client) Stream(ctx context.Context, model string, messages []Message, o
 	if messages == nil {
 		messages = []Message{}
 	}
-	req := chatRequest{Model: model, Messages: messages, Stream: true}
-	return c.streamChat(ctx, req, func(body io.Reader, readErr func(error) error) error {
-		return readStream(body, onDelta, readErr)
+	cacheKey := c.cacheKeyFor(ctx)
+	req := chatRequest{Model: model, Messages: messages, Stream: true, PromptCacheKey: cacheKey}
+	var fallback any
+	if cacheKey != "" {
+		plain := req
+		plain.PromptCacheKey = ""
+		fallback = plain
+	}
+	var usage Usage
+	err := c.streamChat(ctx, req, fallback, func(body io.Reader, readErr func(error) error) error {
+		var rerr error
+		usage, rerr = readStreamUsage(body, onDelta, readErr)
+		return rerr
 	})
+	if err == nil {
+		logUsage(model, SessionFromContext(ctx), usage)
+	}
+	return err
 }
 
 // StreamTurn sends a streaming chat completion with optional tool definitions,
@@ -390,35 +488,89 @@ func (c *Client) StreamTurn(ctx context.Context, model string, messages []ToolMe
 	if messages == nil {
 		messages = []ToolMessage{}
 	}
-	req := toolChatRequest{Model: model, Messages: messages, Tools: tools, Stream: true}
+	cacheKey := c.cacheKeyFor(ctx)
+	req := toolChatRequest{Model: model, Messages: messages, Tools: tools, Stream: true, PromptCacheKey: cacheKey}
+	var fallback any
+	if cacheKey != "" {
+		plain := req
+		plain.PromptCacheKey = ""
+		fallback = plain
+	}
 	var res TurnResult
-	err := c.streamChat(ctx, req, func(body io.Reader, readErr func(error) error) error {
+	err := c.streamChat(ctx, req, fallback, func(body io.Reader, readErr func(error) error) error {
 		var rerr error
 		res, rerr = readTurnStream(body, onDelta, readErr)
 		return rerr
 	})
+	if err == nil {
+		logUsage(model, SessionFromContext(ctx), res.Usage)
+	}
 	return res, err
 }
 
-func (c *Client) streamChat(ctx context.Context, body any, read func(io.Reader, func(error) error) error) error {
+func (c *Client) streamChat(ctx context.Context, body, withoutCacheKey any, read func(io.Reader, func(error) error) error) error {
 	resp, err := c.send(ctx, http.MethodPost, "/chat/completions", body, c.stream)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		head, _ := io.ReadAll(io.LimitReader(resp.Body, 4096)) // 300 code points are at most 1200 bytes
+		resp.Body.Close()
+		detail := pystr.Decode(head)
+		if withoutCacheKey != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && looksLikeCacheKeyRejection(detail) {
+			c.rejectsCacheKey.Store(true)
+			return c.streamChat(ctx, withoutCacheKey, nil, read)
+		}
 		return &Error{
-			Message:    fmt.Sprintf("AI 请求失败（HTTP %d）：%s", resp.StatusCode, pystr.Head(pystr.Decode(head), 300)),
+			Message:    fmt.Sprintf("AI 请求失败（HTTP %d）：%s", resp.StatusCode, pystr.Head(detail, 300)),
 			StatusCode: resp.StatusCode,
 		}
 	}
+	defer resp.Body.Close()
 	return read(resp.Body, func(err error) error {
 		if stop := interrupted(resp); stop != nil {
 			return stop
 		}
 		return &Error{Message: "读取 AI 响应失败：" + err.Error(), Err: err}
 	})
+}
+
+func looksLikeCacheKeyRejection(detail string) bool {
+	lower := strings.ToLower(detail)
+	if strings.Contains(lower, "prompt_cache_key") {
+		return true
+	}
+	if strings.Contains(lower, "tool") {
+		return false
+	}
+	for _, needle := range []string{"unknown field", "unrecognized", "extra_forbidden", "additional properties", "extra inputs are not permitted"} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func logUsage(model, session string, u Usage) {
+	if u.PromptTokens <= 0 && u.CachedTokens <= 0 && u.CacheWriteTokens <= 0 {
+		return
+	}
+	hitPct := 0
+	if u.PromptTokens > 0 {
+		hitPct = (u.CachedTokens * 100) / u.PromptTokens
+	}
+	args := []any{
+		"model", model,
+		"prompt_tokens", u.PromptTokens,
+		"cached_tokens", u.CachedTokens,
+		"cache_write_tokens", u.CacheWriteTokens,
+		"completion_tokens", u.CompletionTokens,
+		"cache_hit_pct", hitPct,
+	}
+	if session != "" {
+		args = append(args, "session", session)
+	}
+	slog.Info("ai: usage", args...)
 }
 
 // Complete is Stream collecting the whole answer.
@@ -471,6 +623,9 @@ func (c *Client) send(ctx context.Context, method, endpoint string, body any, t 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("User-Agent", c.userAgent)
+	if sid := SessionFromContext(ctx); sid != "" {
+		req.Header.Set("X-Session-Id", sid)
+	}
 	if key := c.apiKey(); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
