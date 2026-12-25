@@ -164,49 +164,43 @@ func TestBuildChatMessagesScopes(t *testing.T) {
 		t.Errorf("system = %q", msgs[0].Content)
 	}
 
-	// "" behaves like "note": static system prompt (no note content/selection),
-	// with the map, open note and selection attached to the latest user turn.
+	// "" behaves like "note": with a path, the map plus that note. The
+	// selection goes with the last question.
 	msgs, err = BuildChatMessages(v, 1<<20, history, "", "small.md", strings.Repeat("选", selectionLimit+1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	system := msgs[0].Content
-	if !strings.Contains(system, dataNote) || strings.Contains(system, "small.md") || strings.Contains(system, "<selection>") {
-		t.Errorf("system should stay static without per-note/selection data:\n%s", system)
-	}
-	userCtx := msgs[1].Content
 	for _, part := range []string{
+		"今天是 2026-01-02。\n\n" + dataNote,
 		"# 笔记库索引（共 5 篇，路径、标题与摘要；需要更多笔记的全文时请用户切换到「整个知识库」）\n- big.md",
 		"用户当前打开的笔记：\n<note path=\"small.md\">\n" + strings.Repeat("s", 59) + "\n</note>",
-		"用户在笔记中选中的文本：\n<selection>\n" + strings.Repeat("选", selectionLimit) + "\n…（已截断）\n</selection>",
-		"\n\nneedle",
 	} {
-		if !strings.Contains(userCtx, part) {
-			t.Errorf("note scope user message lacks %q", part[:min(len(part), 80)])
+		if !strings.Contains(system, part) {
+			t.Errorf("note scope lacks %q", part[:min(len(part), 80)])
 		}
 	}
-	if strings.Contains(userCtx, "Chats/c.md") {
+	if strings.Contains(system, "Chats/c.md") {
 		t.Error("note scope index lists chats")
 	}
+	if want := "<selection>\n" + strings.Repeat("选", selectionLimit) + "\n…（已截断）\n</selection>\n\nneedle"; strings.Contains(system, "<selection>") || !strings.HasSuffix(msgs[1].Content, want) || msgs[2] != history[2] {
+		t.Error("the selection is not in front of the last question only")
+	}
 
-	// "vault": static system prompt identical to ScopeNote; the last message
-	// is the search query (the assistant's "yes" matches nothing, so no note
-	// body joins the map).
+	// "vault": the last message is the search query (the assistant's "yes"
+	// matches nothing, so no note body joins the map).
 	msgs, err = BuildChatMessages(v, 1<<20, history, ScopeVault, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if msgs[0].Content != system {
-		t.Errorf("ScopeVault and ScopeNote system prompts should be identical")
-	}
-	if got := strings.Join(included(msgs[1].Content), " "); got != "" {
+	if got := strings.Join(included(msgs[0].Content), " "); got != "" || msgs[1] != history[0] {
 		t.Errorf("vault scope included %q", got)
 	}
 	msgs, err = BuildChatMessages(v, 1<<20, history[:1], ScopeVault, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(included(msgs[1].Content), " "); got != "big.md copilot/p.md" {
+	if got := strings.Join(included(msgs[0].Content), " "); got != "big.md copilot/p.md" {
 		t.Errorf("vault scope with query included %q", got)
 	}
 

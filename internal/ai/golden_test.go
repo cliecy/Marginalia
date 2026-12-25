@@ -269,14 +269,14 @@ func TestGoldenAgent(t *testing.T) {
 						t.Errorf("call %d message %d is empty", i, j)
 					}
 				}
-				// Plan and Write share one byte-identical system prompt (conventions
-				// + source chats) for prompt caching, while the phase prompt
-				// (PlanPrompt / WritePrompt) opens the user message.
+				// Plan and Write share one byte-identical system prompt for prompt
+				// caching; the phase prompt (PlanPrompt / WritePrompt) is in the
+				// user message, after the chats to distil.
 				if i > 0 && got.Messages[0].Content != model.calls[0].Messages[0].Content {
 					t.Errorf("call %d system prompt differs from plan system prompt", i)
 				}
-				if !strings.HasPrefix(got.Messages[1].Content, want.Messages[0].Content) {
-					t.Errorf("call %d user message does not start with expected phase prompt", i)
+				if !strings.Contains(got.Messages[1].Content, want.Messages[0].Content) {
+					t.Errorf("call %d user message lacks the phase prompt", i)
 				}
 			}
 

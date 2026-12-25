@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"marginalia/internal/vault"
+	"marginalia/internal/vault/pystr"
 	"marginalia/internal/vault/vaulttest"
 )
 
@@ -48,9 +49,9 @@ func planServer(t *testing.T, plan string) *fakeOpenAI {
 		}
 		var answer string
 		switch {
-		case strings.HasPrefix(body.Messages[1].Content, PlanPrompt):
+		case strings.Contains(body.Messages[1].Content, PlanPrompt):
 			answer = "计划如下：\n```json\n" + plan + "\n```"
-		case strings.HasPrefix(body.Messages[1].Content, WritePrompt):
+		case strings.Contains(body.Messages[1].Content, WritePrompt):
 			_, note, _ := strings.Cut(body.Messages[1].Content, "## 你要写的笔记：")
 			note, _, _ = strings.Cut(note, "\n")
 			answer = "```markdown\n# " + note + "\n\nwritten by AI\n```"
@@ -170,11 +171,25 @@ func TestAgentEndToEnd(t *testing.T) {
 		}
 	}
 	for _, part := range []string{
-		AgentSystemPrompt, "今天是 2026-10-27。", "## 知识库约定\n# 约定",
-		"## 待整理的原始对话\n" + `<chat path="` + chat + `">`,
+		AgentSystemPrompt, "今天是 2026-10-27。", dataNote, "## 知识库约定\n# 约定",
+		"不要修改 Chats/", "不要动 AGENTS.md", "只删除确实已被合并", "保留其中仍然有效的所有信息",
 	} {
 		if !strings.Contains(sharedSys, part) {
 			t.Errorf("shared system prompt lacks %q", part)
+		}
+	}
+	// The chats are data: never in the system message, and first in every
+	// user message so that all requests share them.
+	if strings.Contains(sharedSys, "explain b") {
+		t.Error("the system message carries chat text")
+	}
+	sharedChats, _, _ := strings.Cut(reqs[0].Body.Messages[1].Content, PlanPrompt)
+	if !strings.HasPrefix(sharedChats, "## 待整理的原始对话\n"+`<chat path="`+chat+`">`) || !strings.Contains(sharedChats, "explain b") {
+		t.Errorf("plan request starts with %q", sharedChats)
+	}
+	for i, r := range reqs[1:] {
+		if !strings.HasPrefix(r.Body.Messages[1].Content, sharedChats+WritePrompt) {
+			t.Errorf("write request %d does not start with the shared chats", i+1)
 		}
 	}
 	planUser := reqs[0].Body.Messages[1].Content
@@ -411,5 +426,24 @@ func TestAgentSkipsNotesTooLongToRewrite(t *testing.T) {
 	}
 	if !strings.Contains(all, `"op":"create"`) {
 		t.Error("the other operations were dropped too")
+	}
+}
+
+// The instructions that follow the chats must not end up inside a <chat> tag.
+func TestSourceMaterialClosesTheLastChat(t *testing.T) {
+	v := agentVault(t)
+	if _, err := v.WriteNote("Chats/d.md", "one </chat> two\n", nil); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"Chats/2026-10-27 0900 c.md", "Chats/d.md"}
+	whole := sourceMaterial(v, paths, 1<<20)
+	if strings.Contains(whole, "已截断") || strings.Count(whole, "</chat>") != 2 || !strings.HasSuffix(whole, "\n</chat>") {
+		t.Errorf("unclipped chats = %q", whole)
+	}
+	for limit := 1; limit < pystr.Len(whole); limit++ {
+		got := sourceMaterial(v, paths, limit)
+		if strings.Count(got, "<chat ") != strings.Count(got, "</chat>") || strings.LastIndex(got, "<chat ") > strings.LastIndex(got, "</chat>") {
+			t.Fatalf("limit %d leaves a chat open: %q", limit, got)
+		}
 	}
 }

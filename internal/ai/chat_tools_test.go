@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"marginalia/internal/vault"
 	"marginalia/internal/vault/vaulttest"
@@ -458,5 +459,86 @@ func TestRunChatWriteNoteKeepsLongNotes(t *testing.T) {
 	}
 	if len(proposals) != 1 || !strings.HasSuffix(proposals[0].After, "长\n结尾\n") {
 		t.Errorf("%d proposals, want only the edit", len(proposals))
+	}
+}
+
+// An edited note, a changed AGENTS.md and a new date are in the very next
+// request, tools or not.
+func TestChatNextRequestHasCurrentNoteConventionsAndDate(t *testing.T) {
+	for _, tools := range []bool{true, false} {
+		v := chatTestVault(t)
+		f := newFakeOpenAI(t)
+		f.setChat(streamDeltas("好"))
+		req := ChatRequest{Scope: ScopeNote, Path: "Knowledge/PPO.md", SessionID: "s", Tools: &tools, History: []Message{{Role: RoleUser, Content: "你好"}}}
+		send := func() string {
+			t.Helper()
+			if err := RunChat(context.Background(), f.client(""), v, 20000, req, func(ChatEvent) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			var all strings.Builder
+			reqs := f.recorded()
+			for _, m := range reqs[len(reqs)-1].Body.Messages {
+				all.WriteString(m.Content + "\n")
+			}
+			return all.String()
+		}
+		write := func(path, content string) {
+			t.Helper()
+			if _, err := v.WriteNote(path, content, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check := func(got string, want, unwanted []string) {
+			t.Helper()
+			for _, s := range want {
+				if !strings.Contains(got, s) {
+					t.Errorf("tools %v: the request lacks %q", tools, s)
+				}
+			}
+			for _, s := range unwanted {
+				if strings.Contains(got, s) {
+					t.Errorf("tools %v: the request still has %q", tools, s)
+				}
+			}
+		}
+		before, after := []string{"旧正文", "旧约定", "今天是 2026-12-23。"}, []string{"新正文", "新约定", "今天是 2026-12-24。"}
+
+		freezeClock(t, time.Date(2026, 12, 23, 23, 50, 0, 0, time.Local))
+		write("Knowledge/PPO.md", "# PPO\n旧正文\n")
+		write("AGENTS.md", "旧约定\n")
+		check(send(), before, after)
+
+		freezeClock(t, time.Date(2026, 12, 24, 0, 10, 0, 0, time.Local))
+		write("Knowledge/PPO.md", "# PPO\n新正文\n")
+		write("AGENTS.md", "新约定\n")
+		req.History = append(req.History, Message{Role: RoleAssistant, Content: "好"}, Message{Role: RoleUser, Content: "写今天的日记"})
+		check(send(), after, before)
+	}
+}
+
+func TestChatSessionID(t *testing.T) {
+	v := chatTestVault(t)
+	first := []Message{{Role: RoleUser, Content: "总结"}}
+	derived := chatSessionID(v, "", first)
+	if !strings.HasPrefix(derived, "marginalia-chat-") || derived != sanitizeSessionID(derived) {
+		t.Errorf("derived id = %q", derived)
+	}
+	later := append(first, Message{Role: RoleAssistant, Content: "好"}, Message{Role: RoleUser, Content: "继续"})
+	if chatSessionID(v, " ", later) != derived {
+		t.Error("the derived id changes between turns")
+	}
+	// The service knows the question: it must not be able to test guesses of
+	// the folder.
+	old := sessionHashKey
+	sessionHashKey = []byte("another process")
+	if chatSessionID(v, "", first) == derived {
+		t.Error("the derived id does not depend on the secret key")
+	}
+	sessionHashKey = old
+	if got := chatSessionID(v, "ui-1", first); got != "ui-1" {
+		t.Errorf("explicit id = %q", got)
+	}
+	if got := chatSessionID(v, "", nil); got != "" {
+		t.Errorf("id without a question = %q", got)
 	}
 }
