@@ -173,11 +173,23 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 	}
 
 	hitToolLimit := false
+	keepReasoning := true
 	for round := range maxChatToolRounds {
 		needSep := round > 0 && emittedText.Len() > 0 && !strings.HasSuffix(emittedText.String(), "\n\n")
 		onDelta := deltaHandler(needSep)
 
 		res, err := llm.StreamTurn(ctx, p.model, msgs, tools, onDelta)
+		if plain := withoutReasoning(msgs); plain != nil && isToolUnsupportedErr(err) {
+			// The service refuses what it was sent back, or something else in
+			// the request: only the same request without it can tell.
+			first := err
+			res, err = llm.StreamTurn(ctx, p.model, plain, tools, onDelta)
+			if err == nil {
+				msgs, keepReasoning = plain, false
+			} else if namesReasoning(err) && !namesReasoning(first) {
+				err = first // the second one only complains that it is missing
+			}
+		}
 		if err != nil {
 			if toolsEnabled && round == 0 && !emitted && isToolUnsupportedErr(err) {
 				toolsEnabled = false
@@ -201,11 +213,15 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 			c := res.Content
 			contentPtr = &c
 		}
-		msgs = append(msgs, ToolMessage{
+		turn := ToolMessage{
 			Role:      RoleAssistant,
 			Content:   contentPtr,
 			ToolCalls: res.ToolCalls,
-		})
+		}
+		if keepReasoning {
+			turn.ReasoningContent = res.Reasoning
+		}
+		msgs = append(msgs, turn)
 
 		for i, tc := range res.ToolCalls {
 			if err := emitChecked(ChatEvent{Status: ws.statusFor(tc)}); err != nil {
@@ -231,6 +247,10 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 	}
 
 	if hitToolLimit {
+		// A request without tools needs no reasoning.
+		if plain := withoutReasoning(msgs); plain != nil {
+			msgs = plain
+		}
 		// Without tools the model can only answer: a call made here would be lost.
 		onDelta := deltaHandler(emittedText.Len() > 0 && !strings.HasSuffix(emittedText.String(), "\n\n"))
 		res, err := llm.StreamTurn(ctx, p.model, msgs, nil, onDelta)
@@ -255,6 +275,26 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 		}
 	}
 	return nil
+}
+
+// withoutReasoning returns a copy of msgs without the reasoning, or nil when
+// they have none.
+func withoutReasoning(msgs []ToolMessage) []ToolMessage {
+	var plain []ToolMessage
+	for i, m := range msgs {
+		if m.ReasoningContent == nil {
+			continue
+		}
+		if plain == nil {
+			plain = append(plain, msgs...)
+		}
+		plain[i].ReasoningContent = nil
+	}
+	return plain
+}
+
+func namesReasoning(err error) bool {
+	return strings.Contains(err.Error(), "reasoning_content")
 }
 
 func isToolUnsupportedErr(err error) bool {
