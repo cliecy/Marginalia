@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -742,7 +743,7 @@ func TestStreamCacheKeyRetry(t *testing.T) {
 			}
 			return ok
 		}, []string{"KT T K P", "T P"}, ""},
-		{"always refused", always(reply{400, tooLong}), []string{"KT T K P", "KT K"}, tooLong},
+		{"always refused", always(reply{400, tooLong}), []string{"KT T K P", "KT T K P"}, tooLong},
 		{"always refused, names the key", refusesKey(reply{400, "prompt_cache_key"}, reply{400, tooLong}), []string{"KT T K P", "KT T K P"}, tooLong},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -785,6 +786,69 @@ func TestStreamCacheKeyRetry(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A failure proves nothing about the key; an answer to a request with it does.
+func TestStreamCacheKeyRemembersOnlySuccess(t *testing.T) {
+	type step struct {
+		upstream  string // what serves the question: "good", "nokey" (refuses the key without naming it)
+		tooLong   bool
+		sent      string
+		wantError bool
+	}
+	for _, c := range []struct {
+		name  string
+		steps []step
+	}{
+		{"refuses the key, first question too long", []step{{"nokey", true, "KT T K P", true}, {"nokey", false, "KT T", false}, {"nokey", false, "T", false}}},
+		{"always refused before and after a success", []step{{"good", true, "KT T K P", true}, {"good", false, "KT", false}, {"good", true, "KT K", true}}},
+		{"another upstream of the group refuses the key", []step{{"good", false, "KT", false}, {"nokey", false, "KT T", false}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeOpenAI(t)
+			var sent []string
+			var now step
+			f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				kind := ""
+				if body["prompt_cache_key"] != nil {
+					kind = "K"
+				}
+				if body["tools"] != nil {
+					kind += "T"
+				}
+				sent = append(sent, cmp.Or(kind, "P"))
+				if now.tooLong || now.upstream == "nokey" && body["prompt_cache_key"] != nil {
+					w.WriteHeader(400)
+					io.WriteString(w, "Invalid request parameters")
+					return
+				}
+				writeSSE(w, deltaEvent("ok"))
+			})
+			v, cl := chatTestVault(t), f.client("magpie")
+			for i, st := range c.steps {
+				now, sent = st, nil
+				err := RunChat(context.Background(), cl, v, 20000, ChatRequest{
+					Scope: ScopeVault, SessionID: fmt.Sprintf("conversation-%s", st.upstream), History: []Message{{Role: RoleUser, Content: "hi"}},
+				}, func(ChatEvent) error { return nil })
+				if got := strings.Join(sent, " "); got != st.sent || (err != nil) != st.wantError {
+					t.Errorf("question %d sent %q (error %v), want %q", i+1, got, err, st.sent)
+				}
+			}
+		})
+	}
+}
+
+func TestAcceptedKeysAreBounded(t *testing.T) {
+	var a acceptedKeys
+	for i := range 3 * maxAcceptedKeys {
+		k := acceptedKey{"m", fmt.Sprint(i)}
+		a.add(k)
+		if !a.has(k) || len(a.set) > maxAcceptedKeys {
+			t.Fatalf("after %d entries: %d kept, the last one known: %v", i+1, len(a.set), a.has(k))
+		}
 	}
 }
 

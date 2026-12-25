@@ -114,8 +114,8 @@ type Client struct {
 	http            *http.Client
 	models          timeouts // overridable in tests
 	stream          timeouts
-	rejectsCacheKey atomic.Bool // the service refuses prompt_cache_key
-	keyNotCause     sync.Map    // requestShape -> true: refused without the key too
+	rejectsCacheKey atomic.Bool  // the service refuses prompt_cache_key
+	acceptsCacheKey acceptedKeys // conversations in which it took prompt_cache_key
 }
 
 // NewClient returns a client for opts.
@@ -461,7 +461,7 @@ func (c *Client) Stream(ctx context.Context, model string, messages []Message, o
 	}
 	cacheKey := c.cacheKeyFor(ctx)
 	req := chatRequest{Model: model, Messages: messages, Stream: true, PromptCacheKey: cacheKey}
-	r := completion{shape: requestShape{model: model}, body: req}
+	r := completion{model: model, body: req}
 	if cacheKey != "" {
 		plain := req
 		plain.PromptCacheKey = ""
@@ -491,7 +491,7 @@ func (c *Client) StreamTurn(ctx context.Context, model string, messages []ToolMe
 	}
 	cacheKey := c.cacheKeyFor(ctx)
 	req := toolChatRequest{Model: model, Messages: messages, Tools: tools, Stream: true, PromptCacheKey: cacheKey}
-	r := completion{shape: requestShape{model: model, tools: len(tools) > 0}, body: req}
+	r := completion{model: model, body: req}
 	if cacheKey != "" {
 		plain := req
 		plain.PromptCacheKey = ""
@@ -511,16 +511,9 @@ func (c *Client) StreamTurn(ctx context.Context, model string, messages []ToolMe
 
 // completion is one streaming request to /chat/completions.
 type completion struct {
-	shape      requestShape
+	model      string
 	body       any
 	withoutKey any // body without prompt_cache_key; nil when body has none
-}
-
-// requestShape tells apart requests that a service may refuse for different
-// reasons: a model without tool support refuses only those with tools.
-type requestShape struct {
-	model string
-	tools bool
 }
 
 // streamReader reads a completion stream, passes its text to onDelta and turns
@@ -533,9 +526,10 @@ type streamReader func(body io.Reader, onDelta func(string) error, readErr func(
 // not every service says what it refused. It is never repeated once text has
 // been passed on.
 //
-// Both outcomes are remembered: the key is left out from then on unless the
-// second request is a bad one too, and after an unnamed error that happened
-// without the key as well, requests of that shape are not repeated again.
+// The key is left out from then on unless the second request is a bad one too.
+// Once a request with the key has been answered in a conversation, unnamed
+// errors in it have another cause and are not repeated. A failure proves
+// nothing about the key, so it is not remembered.
 func (c *Client) streamChat(ctx context.Context, r completion, onDelta func(string) error, read streamReader) error {
 	started := false
 	forward := func(delta string) error {
@@ -546,12 +540,16 @@ func (c *Client) streamChat(ctx context.Context, r completion, onDelta func(stri
 		return onDelta(delta)
 	}
 	status, detail, err := c.attempt(ctx, r.body, forward, read)
+	named := strings.Contains(strings.ToLower(detail), "prompt_cache_key")
+	key := acceptedKey{r.model, SessionFromContext(ctx)}
+	if r.withoutKey != nil && status == http.StatusOK && !named {
+		c.acceptsCacheKey.add(key)
+	}
 	if err == nil || started || r.withoutKey == nil {
 		return err
 	}
-	named := strings.Contains(strings.ToLower(detail), "prompt_cache_key")
 	if !named {
-		if _, known := c.keyNotCause.Load(r.shape); known || !badRequest(status) {
+		if !badRequest(status) || c.acceptsCacheKey.has(key) {
 			return err
 		}
 	}
@@ -564,14 +562,45 @@ func (c *Client) streamChat(ctx context.Context, r completion, onDelta func(stri
 	case ctx.Err() != nil:
 		return ctx.Err()
 	case badRequest(status):
-		if !named {
-			c.keyNotCause.Store(r.shape, true)
-		}
 		return retryErr
 	case status != 0:
 		c.rejectsCacheKey.Store(true)
 	}
 	return err // a busy or unreachable service says nothing about the question
+}
+
+// acceptedKey is a conversation with a model. The model alone would not do: a
+// gateway may serve one name from several services, but keeps a conversation on
+// one of them.
+type acceptedKey struct{ model, session string }
+
+// maxAcceptedKeys bounds acceptedKeys in a server that runs for long.
+const maxAcceptedKeys = 1000
+
+// acceptedKeys is a bounded set, safe for concurrent use. It is emptied when
+// full: forgetting an entry costs at most one more request.
+type acceptedKeys struct {
+	mu  sync.Mutex
+	set map[acceptedKey]struct{}
+}
+
+func (a *acceptedKeys) has(k acceptedKey) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.set[k]
+	return ok
+}
+
+func (a *acceptedKeys) add(k acceptedKey) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, ok := a.set[k]; ok {
+		return
+	}
+	if a.set == nil || len(a.set) >= maxAcceptedKeys {
+		a.set = map[acceptedKey]struct{}{}
+	}
+	a.set[k] = struct{}{}
 }
 
 func badRequest(status int) bool {
