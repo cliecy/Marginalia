@@ -142,9 +142,9 @@ type AgentRequest struct {
 // create and update are corrected to match whether the note exists. Only the
 // first MaxAgentOperations operations are considered.
 //
-// A note that is too long to rewrite, or whose new text comes back empty or
-// cut off, is skipped with a status event that names it in Skipped, and the
-// run goes on with the other operations. The writer of the later notes is told
+// A note that is too long to rewrite, that cannot be written (see unwritable),
+// or whose new text comes back empty or cut off, is skipped with a status event
+// that names it in Skipped, and the run goes on with the other operations. The writer of the later notes is told
 // not to remove text that was meant for the skipped ones.
 //
 // budget is the context size in characters (config AISettings.VaultCharBudget);
@@ -232,6 +232,14 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 		status := fmt.Sprintf("（%d/%d）%s %s", index+1, len(operations), path, why)
 		return emit(Event{Kind: EventStatus, Message: status, Skipped: path})
 	}
+	// These come before anything is written, so that every writer is told.
+	for index, op := range operations {
+		if path, why := unwritable(v, op, index); why != "" {
+			if err := skip(index, path, why+"，已跳过，请重新整理或手动修改"); err != nil {
+				return err
+			}
+		}
+	}
 	for index, op := range operations[:min(len(operations), MaxAgentOperations)] {
 		proposal, err := propose(v, op)
 		if err != nil {
@@ -242,7 +250,18 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 		}
 		if proposal.Op == OpUpdate && pystr.Len(proposal.Before) > focusNoteLimit {
 			// The writer would see a clipped note and drop the rest of it.
-			if err := skip(index, proposal.Path, "太长，AI 看不到全文，已跳过，请手动修改"); err != nil {
+			const why = "太长，AI 看不到全文，已跳过，请手动修改"
+			if proposal.Path == knowledge.IndexFile {
+				// Every run plans the knowledge map, but no text is moved into
+				// it: were it reported in Skipped, a long one would keep the
+				// chats from ever being marked as distilled.
+				status := fmt.Sprintf("（%d/%d）%s %s", index+1, len(operations), proposal.Path, why)
+				if err := emit(Event{Kind: EventStatus, Message: status}); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := skip(index, proposal.Path, why); err != nil {
 				return err
 			}
 			continue
@@ -289,11 +308,55 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 	return emit(Event{Kind: EventDone, Summary: text(summary), Chats: chats})
 }
 
+// planPath returns the vault path of a planned operation. A new note whose path
+// only lacks the extension gets it.
+func planPath(v *vault.Vault, op *pyyaml.Map) (string, error) {
+	raw := get(op, "path", "")
+	path, err := v.Clean(pyyaml.Str(raw))
+	if _, isText := raw.(string); err == nil && isText && op.Value("op") == OpCreate && !fileTypeRE.MatchString(path) {
+		path += ".md"
+	}
+	return path, err
+}
+
+// fileTypeRE matches a path with a file extension, unlike "GPT-4.1".
+var fileTypeRE = regexp.MustCompile(`\.[A-Za-z][A-Za-z0-9]*$`)
+
+// unwritable returns the path of a planned create or update that will not be
+// written, and why. Both are "" for other operations and for the files the
+// agent must leave alone: existing chats and the conventions.
+func unwritable(v *vault.Vault, op *pyyaml.Map, index int) (path, why string) {
+	if kind := op.Value("op"); kind != OpCreate && kind != OpUpdate {
+		return "", ""
+	}
+	path, err := planPath(v, op)
+	_, isText := op.Value("path").(string)
+	switch {
+	case err != nil || !isText:
+		if path = pystr.Strip(pyyaml.Str(get(op, "path", ""))); path == "" {
+			path = "（没有路径）"
+		}
+		return path, "路径无效"
+	case path == knowledge.ConventionsFile:
+		return "", ""
+	case strings.HasPrefix(path, knowledge.ChatsDir+"/"):
+		if exists(v, path) {
+			return "", ""
+		}
+		return path, "在对话文件夹里，不能写笔记"
+	case !vault.IsNote(path):
+		return path, "不是 Markdown 笔记"
+	case index >= MaxAgentOperations:
+		return path, fmt.Sprintf("超过了一次整理 %d 项的上限", MaxAgentOperations)
+	}
+	return "", ""
+}
+
 // propose validates one planned operation against the vault and returns its
 // proposal without After, or nil when the operation is to be dropped.
 func propose(v *vault.Vault, op *pyyaml.Map) (*Proposal, error) {
 	kind, _ := op.Value("op").(string)
-	path, err := v.Clean(pyyaml.Str(get(op, "path", "")))
+	path, err := planPath(v, op)
 	if err != nil {
 		return nil, nil
 	}

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-const state = vi.hoisted(() => ({ toasts: [], hold: null, events: [], chats: [], apply: null }));
+const state = vi.hoisted(() => ({ toasts: [], hold: null, hang: false, events: [], chats: [], apply: null }));
 
 vi.mock("./Organize.css", () => ({}));
 vi.mock("../app/AppContext.jsx", () => ({
@@ -19,9 +19,11 @@ vi.mock("../ui/index.js", async (importOriginal) => ({
 }));
 vi.mock("../lib/api.js", () => ({
   api: { applyChangeset: (body) => state.apply(body) },
-  stream: async (_url, _body, onEvent) => {
+  stream: async (_url, _body, onEvent, signal) => {
     await state.hold;
     state.events.forEach(onEvent);
+    if (!state.hang) return;
+    await new Promise((_, reject) => signal.addEventListener("abort", () => reject(new DOMException("", "AbortError"))));
   },
 }));
 
@@ -33,6 +35,7 @@ beforeEach(async () => {
   state.chats = [];
   state.toasts = [];
   state.hold = null;
+  state.hang = false;
   state.apply = vi.fn(async () => ({ touched: ["B.md"] }));
   vi.resetModules(); // the run lives in the module
   Organize = (await import("./Organize.jsx")).default;
@@ -105,7 +108,7 @@ it("marks the chats as organized when every note was written", async () => {
 });
 
 const rewrite = (path, before, after) => ({ event: "proposal", proposal: { op: "update", path, reason: "", before, after } });
-const warning = "会删掉内容的修改默认没有勾选";
+const warning = "改动了原有文字的修改（哪怕只是更新日期）默认没有勾选";
 
 it("leaves updates that remove text unselected once a note was skipped", async () => {
   const shortened = (path) => rewrite(path, "# RL\nPPO 的独有内容\n", "# RL\n[[PPO]]\n");
@@ -142,4 +145,46 @@ it("says with the page closed how many changes wait and how many notes are missi
 
 it("reports an error with the page closed only when no change was proposed", async () => {
   expect(await runAway(skipped, done)).toEqual([["err", "有 1 篇笔记没有写成，回「整理知识库」查看"]]);
+});
+
+const failure = { event: "error", message: "AI 请求失败（HTTP 429）" };
+const shorter = rewrite("Big.md", "# 大\n要移走的内容\n", "# 大\n");
+const stopRun = async () => {
+  const button = [...host.querySelectorAll("button")].find((b) => b.textContent.trim() === "停止");
+  await act(async () => button.click());
+};
+
+it.each(["error", "stop"])("treats a run that ends with %s like one with a skip", async (end) => {
+  state.chats = [chat];
+  state.hang = end === "stop";
+  const events = [shorter, proposal("create", "B.md"), proposal("delete", "Old.md")];
+  await run(...events, ...(end === "error" ? [failure] : []));
+  if (end === "stop") await stopRun();
+  expect(checked()).toEqual({ "应用：修改 Big.md": false, "应用：新建 B.md": true, "应用：删除 Old.md": false });
+  expect(host.textContent).toContain(warning);
+  expect(host.textContent).toContain("这次整理没有完成，来源对话不会标记为已整理");
+  const body = await applyAll();
+  expect(body.chats).toEqual([]);
+  expect(body.operations.map((op) => op.path)).toEqual(["B.md"]);
+});
+
+const move = (path, to) => ({ event: "proposal", proposal: { op: "move", path, to, reason: "", before: "x\n" } });
+
+it("leaves changes unselected that need the path of an unselected deletion", async () => {
+  const events = [move("Inbox/c.md", "Inbox/a.md"), move("Inbox/a.md", "K/x.md"), proposal("delete", "K/x.md"), proposal("create", "K/x.md"), move("Inbox/b.md", "K/b.md")];
+  await run(...events, skipped, done);
+  expect([...host.querySelectorAll(".org-prop-head input")].map((box) => box.checked)).toEqual([false, false, false, false, true]);
+  expect(host.textContent).toContain("要用到这些路径的移动和新建也没有勾选");
+});
+
+it("selects everything and marks the chats after an ordinary run", async () => {
+  state.chats = [chat];
+  const long = { event: "status", message: "（4/4）index.md 太长，AI 看不到全文，已跳过，请手动修改" };
+  await run({ event: "plan", summary: "s", count: 4 }, shorter, proposal("delete", "K/x.md"), move("Inbox/a.md", "K/x.md"), long, done);
+  expect(Object.values(checked())).toEqual([true, true, true]);
+  expect(host.textContent).toContain("生成了 3 项修改，等你确认");
+  expect(host.textContent).not.toMatch(/没有勾选|没有写成|没有完成|不会标记/);
+  const body = await applyAll();
+  expect(body.chats).toEqual(["Chats/a.md"]);
+  expect(body.operations).toHaveLength(3);
 });
