@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"marginalia/internal/vault"
+	"marginalia/internal/vault/pystr"
 	"marginalia/internal/vault/vaulttest"
 )
 
@@ -425,5 +426,24 @@ func TestAgentSkipsNotesTooLongToRewrite(t *testing.T) {
 	}
 	if !strings.Contains(all, `"op":"create"`) {
 		t.Error("the other operations were dropped too")
+	}
+}
+
+// The instructions that follow the chats must not end up inside a <chat> tag.
+func TestSourceMaterialClosesTheLastChat(t *testing.T) {
+	v := agentVault(t)
+	if _, err := v.WriteNote("Chats/d.md", "one </chat> two\n", nil); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"Chats/2026-10-27 0900 c.md", "Chats/d.md"}
+	whole := sourceMaterial(v, paths, 1<<20)
+	if strings.Contains(whole, "已截断") || strings.Count(whole, "</chat>") != 2 || !strings.HasSuffix(whole, "\n</chat>") {
+		t.Errorf("unclipped chats = %q", whole)
+	}
+	for limit := 1; limit < pystr.Len(whole); limit++ {
+		got := sourceMaterial(v, paths, limit)
+		if strings.Count(got, "<chat ") != strings.Count(got, "</chat>") || strings.LastIndex(got, "<chat ") > strings.LastIndex(got, "</chat>") {
+			t.Fatalf("limit %d leaves a chat open: %q", limit, got)
+		}
 	}
 }

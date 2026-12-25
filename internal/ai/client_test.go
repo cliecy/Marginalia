@@ -698,44 +698,184 @@ func TestStreamSessionHeadersAndCacheKeyFallback(t *testing.T) {
 	}
 }
 
-// Services that refuse prompt_cache_key don't always say so.
-func TestStreamCacheKeyRejectedWithoutNamingIt(t *testing.T) {
+// What a service answers decides whether a request is repeated without
+// prompt_cache_key, what is remembered and which error the user sees. Every
+// letter is one request: K with the key, T with tools, P with neither, KT both.
+func TestStreamCacheKeyRetry(t *testing.T) {
+	type reply struct {
+		status int
+		text   string
+	}
+	ok := reply{status: 200}
+	const generic, tooLong = "Invalid request parameters", "context length exceeded"
+	// refusesKey answers bad to requests with the key and rest to the others.
+	refusesKey := func(bad, rest reply) func(key, tools bool) reply {
+		return func(key, _ bool) reply {
+			if key {
+				return bad
+			}
+			return rest
+		}
+	}
+	always := func(r reply) func(key, tools bool) reply { return refusesKey(r, r) }
+	noTools := func(_, tools bool) reply {
+		if tools {
+			return reply{400, "tools are not supported"}
+		}
+		return ok
+	}
 	for _, c := range []struct {
 		name    string
-		refuse  func(body map[string]any) bool
-		status  int
-		sent    []bool // prompt_cache_key in each request of two calls
-		wantErr bool
+		service func(key, tools bool) reply
+		sent    []string // the requests of two questions
+		wantErr string   // of the second question, "" = answered
 	}{
-		{"cache key", func(b map[string]any) bool { return b["prompt_cache_key"] != nil }, 400, []bool{true, false, false}, false},
-		{"cache key, 422", func(b map[string]any) bool { return b["prompt_cache_key"] != nil }, 422, []bool{true, false, false}, false},
-		{"another cause", func(map[string]any) bool { return true }, 400, []bool{true, false, true, false}, true},
-		{"not a bad request", func(map[string]any) bool { return true }, 500, []bool{true, true}, true},
+		{"accepts all", always(ok), []string{"KT", "KT"}, ""},
+		{"refuses the key, 400", refusesKey(reply{400, generic}, ok), []string{"KT T", "T"}, ""},
+		{"refuses the key, 422", refusesKey(reply{422, generic}, ok), []string{"KT T", "T"}, ""},
+		{"names the key, 500", refusesKey(reply{500, "unknown field Prompt_Cache_Key"}, ok), []string{"KT T", "T"}, ""},
+		{"other server error", always(reply{500, "down"}), []string{"KT", "KT"}, "down"},
+		{"no tool support", noTools, []string{"KT T K", "KT K"}, ""},
+		{"no tool support, refuses the key", func(key, tools bool) reply {
+			if key || tools {
+				return reply{400, generic}
+			}
+			return ok
+		}, []string{"KT T K P", "T P"}, ""},
+		{"always refused", always(reply{400, tooLong}), []string{"KT T K P", "KT K"}, tooLong},
+		{"always refused, names the key", refusesKey(reply{400, "prompt_cache_key"}, reply{400, tooLong}), []string{"KT T K P", "KT T K P"}, tooLong},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeOpenAI(t)
-			var sent []bool
+			var sent []string
 			f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&body)
-				sent = append(sent, body["prompt_cache_key"] != nil)
-				if c.refuse(body) {
-					w.WriteHeader(c.status)
-					io.WriteString(w, `{"error":{"message":"Invalid request parameters"}}`)
+				key, tools := body["prompt_cache_key"] != nil, body["tools"] != nil
+				kind := ""
+				if key {
+					kind = "K"
+				}
+				if tools {
+					kind += "T"
+				}
+				if kind == "" {
+					kind = "P"
+				}
+				sent = append(sent, kind)
+				if a := c.service(key, tools); a.status != 200 {
+					w.WriteHeader(a.status)
+					fmt.Fprintf(w, `{"error":{"message":%q}}`, a.text)
 					return
 				}
 				writeSSE(w, deltaEvent("ok"))
 			})
-			cl := f.client("magpie")
-			ctx := WithSession(context.Background(), "s")
-			// Stream (organize) and StreamTurn (chat) share the retry.
-			answer, err1 := cl.Complete(ctx, "m", nil)
-			res, err2 := cl.StreamTurn(ctx, "m", nil, nil, nil)
-			if (err1 != nil) != c.wantErr || (err2 != nil) != c.wantErr || !c.wantErr && (answer != "ok" || res.Content != "ok") {
-				t.Errorf("answers %q %q, errors %v, %v", answer, res.Content, err1, err2)
+			v, cl := chatTestVault(t), f.client("magpie")
+			for i, want := range c.sent {
+				sent = nil
+				var answer string
+				err := RunChat(context.Background(), cl, v, 20000, ChatRequest{
+					Scope: ScopeVault, SessionID: "s", History: []Message{{Role: RoleUser, Content: "hi"}},
+				}, func(ev ChatEvent) error { answer += ev.Delta; return nil })
+				if got := strings.Join(sent, " "); got != want {
+					t.Errorf("question %d sent %q, want %q", i+1, got, want)
+				}
+				if c.wantErr == "" && (err != nil || answer != "ok") || c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)) {
+					t.Errorf("question %d: answer %q, error %v, want error %q", i+1, answer, err, c.wantErr)
+				}
 			}
-			if !reflect.DeepEqual(sent, c.sent) {
-				t.Errorf("prompt_cache_key sent = %v, want %v", sent, c.sent)
+		})
+	}
+}
+
+// A retry that meets a busy or unreachable service must not hide what the
+// service said about the request, and a refused key stays refused.
+func TestStreamCacheKeyRetryKeepsTheFirstError(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		retry func(w http.ResponseWriter)
+		next  bool // the next request still has the key
+	}{
+		{"rate limit", func(w http.ResponseWriter) { w.WriteHeader(429); io.WriteString(w, "slow down") }, false},
+		{"server error", func(w http.ResponseWriter) { w.WriteHeader(503) }, false},
+		{"no connection", func(http.ResponseWriter) { panic(http.ErrAbortHandler) }, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeOpenAI(t)
+			var keys []bool
+			f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body chatRequest
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				keys = append(keys, body.PromptCacheKey != "")
+				switch len(keys) {
+				case 1:
+					w.WriteHeader(400)
+					io.WriteString(w, "context length exceeded")
+				case 2:
+					c.retry(w)
+				default:
+					writeSSE(w, deltaEvent("ok"))
+				}
+			})
+			cl, ctx := f.client("magpie"), WithSession(context.Background(), "s")
+			_, err := cl.Complete(ctx, "m", nil)
+			var aiErr *Error
+			if !errors.As(err, &aiErr) || aiErr.StatusCode != 400 || !strings.Contains(aiErr.Message, "context length exceeded") {
+				t.Errorf("error = %v, want the first one", err)
+			}
+			if answer, err := cl.Complete(ctx, "m", nil); answer != "ok" || err != nil {
+				t.Errorf("next answer = %q, %v", answer, err)
+			}
+			if want := []bool{true, false, c.next}; !reflect.DeepEqual(keys, want) {
+				t.Errorf("prompt_cache_key sent = %v, want %v", keys, want)
+			}
+		})
+	}
+}
+
+func TestStreamCacheKeyRetryCanceled(t *testing.T) {
+	f := newFakeOpenAI(t)
+	ctx, cancel := context.WithCancel(WithSession(context.Background(), "s"))
+	defer cancel()
+	requests := 0
+	f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if requests++; requests == 1 {
+			w.WriteHeader(400)
+			return
+		}
+		cancel()
+		<-r.Context().Done()
+	})
+	if _, err := f.client("magpie").Complete(ctx, "m", nil); err != context.Canceled || requests != 2 {
+		t.Errorf("error = %v after %d requests, want context.Canceled after 2", err, requests)
+	}
+}
+
+// Errors can also arrive inside a stream that began with status 200.
+func TestStreamCacheKeyNamedInsideTheStream(t *testing.T) {
+	const refusal = `data: {"error":{"message":"prompt_cache_key is not supported"}}` + "\n\n"
+	for _, c := range []struct {
+		name, before, want string
+		requests           int
+	}{
+		{"before any text", "", "ok", 2},
+		{"after text", deltaEvent("half"), "half", 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeOpenAI(t)
+			requests := 0
+			f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests++; requests == 1 {
+					writeSSE(w, c.before+refusal)
+					return
+				}
+				writeSSE(w, deltaEvent("ok"))
+			})
+			var got string
+			_, err := f.client("magpie").StreamTurn(WithSession(context.Background(), "s"), "m", nil, nil, func(d string) error { got += d; return nil })
+			if got != c.want || requests != c.requests || (err != nil) != (c.requests == 1) {
+				t.Errorf("text %q after %d requests, error %v", got, requests, err)
 			}
 		})
 	}

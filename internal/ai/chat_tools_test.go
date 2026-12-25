@@ -527,6 +527,14 @@ func TestChatSessionID(t *testing.T) {
 	if chatSessionID(v, " ", later) != derived {
 		t.Error("the derived id changes between turns")
 	}
+	// The service knows the question: it must not be able to test guesses of
+	// the folder.
+	old := sessionHashKey
+	sessionHashKey = []byte("another process")
+	if chatSessionID(v, "", first) == derived {
+		t.Error("the derived id does not depend on the secret key")
+	}
+	sessionHashKey = old
 	if got := chatSessionID(v, "ui-1", first); got != "ui-1" {
 		t.Errorf("explicit id = %q", got)
 	}

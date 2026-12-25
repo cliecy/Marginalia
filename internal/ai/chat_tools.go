@@ -2,6 +2,8 @@ package ai
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -95,18 +97,29 @@ func PrepareChat(v *vault.Vault, budget int, req ChatRequest) (*PreparedChat, er
 	return p, nil
 }
 
+// sessionHashKey is the key of the ids made by chatSessionID, new in every
+// process.
+var sessionHashKey = func() []byte {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key) // never fails: crypto/rand ends the program instead
+	return key
+}()
+
 // chatSessionID names the conversation for the X-Session-Id header and
 // prompt_cache_key: the client's session_id or, without one, a hash of the
-// vault folder and the first question. Conversations that open with the same
-// words share that hash, so it must never be used to look anything up.
+// vault folder and the first question. The hash is keyed, so that the service,
+// which knows the question, cannot find out the folder by guessing. It stays
+// the same while the app runs. Conversations that open with the same words
+// share it, so it must never be used to look anything up.
 func chatSessionID(v *vault.Vault, explicit string, history []Message) string {
 	if id := sanitizeSessionID(explicit); id != "" {
 		return id
 	}
 	for _, m := range history {
 		if m.Role == RoleUser {
-			sum := sha256.Sum256([]byte(v.Root() + "\x00" + m.Content))
-			return "marginalia-chat-" + hex.EncodeToString(sum[:16])
+			mac := hmac.New(sha256.New, sessionHashKey)
+			mac.Write([]byte(v.Root() + "\x00" + m.Content))
+			return "marginalia-chat-" + hex.EncodeToString(mac.Sum(nil)[:16])
 		}
 	}
 	return ""

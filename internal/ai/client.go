@@ -114,7 +114,8 @@ type Client struct {
 	http            *http.Client
 	models          timeouts // overridable in tests
 	stream          timeouts
-	rejectsCacheKey atomic.Bool
+	rejectsCacheKey atomic.Bool // the service refuses prompt_cache_key
+	keyNotCause     sync.Map    // requestShape -> true: refused without the key too
 }
 
 // NewClient returns a client for opts.
@@ -460,14 +461,14 @@ func (c *Client) Stream(ctx context.Context, model string, messages []Message, o
 	}
 	cacheKey := c.cacheKeyFor(ctx)
 	req := chatRequest{Model: model, Messages: messages, Stream: true, PromptCacheKey: cacheKey}
-	var fallback any
+	r := completion{shape: requestShape{model: model}, body: req}
 	if cacheKey != "" {
 		plain := req
 		plain.PromptCacheKey = ""
-		fallback = plain
+		r.withoutKey = plain
 	}
 	var usage Usage
-	err := c.streamChat(ctx, req, fallback, func(body io.Reader, readErr func(error) error) error {
+	err := c.streamChat(ctx, r, onDelta, func(body io.Reader, onDelta func(string) error, readErr func(error) error) error {
 		var rerr error
 		usage, rerr = readStreamUsage(body, onDelta, readErr)
 		return rerr
@@ -490,14 +491,14 @@ func (c *Client) StreamTurn(ctx context.Context, model string, messages []ToolMe
 	}
 	cacheKey := c.cacheKeyFor(ctx)
 	req := toolChatRequest{Model: model, Messages: messages, Tools: tools, Stream: true, PromptCacheKey: cacheKey}
-	var fallback any
+	r := completion{shape: requestShape{model: model, tools: len(tools) > 0}, body: req}
 	if cacheKey != "" {
 		plain := req
 		plain.PromptCacheKey = ""
-		fallback = plain
+		r.withoutKey = plain
 	}
 	var res TurnResult
-	err := c.streamChat(ctx, req, fallback, func(body io.Reader, readErr func(error) error) error {
+	err := c.streamChat(ctx, r, onDelta, func(body io.Reader, onDelta func(string) error, readErr func(error) error) error {
 		var rerr error
 		res, rerr = readTurnStream(body, onDelta, readErr)
 		return rerr
@@ -508,40 +509,102 @@ func (c *Client) StreamTurn(ctx context.Context, model string, messages []ToolMe
 	return res, err
 }
 
-// streamChat posts body and hands the event stream to read. withoutCacheKey is
-// the same request without prompt_cache_key (nil when body has none): it is
-// sent once when the service answers 400 or 422, because services that refuse
-// the field don't always name it. Only when that works is the field left out
-// from then on; any other cause fails again and is reported.
-func (c *Client) streamChat(ctx context.Context, body, withoutCacheKey any, read func(io.Reader, func(error) error) error) error {
-	resp, err := c.send(ctx, http.MethodPost, "/chat/completions", body, c.stream)
-	if err != nil {
+// completion is one streaming request to /chat/completions.
+type completion struct {
+	shape      requestShape
+	body       any
+	withoutKey any // body without prompt_cache_key; nil when body has none
+}
+
+// requestShape tells apart requests that a service may refuse for different
+// reasons: a model without tool support refuses only those with tools.
+type requestShape struct {
+	model string
+	tools bool
+}
+
+// streamReader reads a completion stream, passes its text to onDelta and turns
+// read errors into user-facing ones with readErr.
+type streamReader func(body io.Reader, onDelta func(string) error, readErr func(error) error) error
+
+// streamChat sends r and hands the answer to read. Some services refuse
+// prompt_cache_key, so a request that carries it is sent once more without it
+// when the error names the field, or when the status is 400 or 422, because
+// not every service says what it refused. It is never repeated once text has
+// been passed on.
+//
+// Both outcomes are remembered: the key is left out from then on unless the
+// second request is a bad one too, and after an unnamed error that happened
+// without the key as well, requests of that shape are not repeated again.
+func (c *Client) streamChat(ctx context.Context, r completion, onDelta func(string) error, read streamReader) error {
+	started := false
+	forward := func(delta string) error {
+		started = true
+		if onDelta == nil {
+			return nil
+		}
+		return onDelta(delta)
+	}
+	status, detail, err := c.attempt(ctx, r.body, forward, read)
+	if err == nil || started || r.withoutKey == nil {
 		return err
 	}
-	if withoutCacheKey != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
-		resp.Body.Close()
-		resp, err = c.send(ctx, http.MethodPost, "/chat/completions", withoutCacheKey, c.stream)
-		if err != nil {
+	named := strings.Contains(strings.ToLower(detail), "prompt_cache_key")
+	if !named {
+		if _, known := c.keyNotCause.Load(r.shape); known || !badRequest(status) {
 			return err
 		}
-		if resp.StatusCode == http.StatusOK {
-			c.rejectsCacheKey.Store(true)
+	}
+
+	status, _, retryErr := c.attempt(ctx, r.withoutKey, forward, read)
+	switch {
+	case status == http.StatusOK:
+		c.rejectsCacheKey.Store(true)
+		return retryErr
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case badRequest(status):
+		if !named {
+			c.keyNotCause.Store(r.shape, true)
 		}
+		return retryErr
+	case status != 0:
+		c.rejectsCacheKey.Store(true)
+	}
+	return err // a busy or unreachable service says nothing about the question
+}
+
+func badRequest(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
+}
+
+// attempt sends one completion request and reads its answer. It returns the
+// HTTP status (0 without a response) and, when the service reported an error,
+// what it said.
+func (c *Client) attempt(ctx context.Context, body any, onDelta func(string) error, read streamReader) (status int, detail string, err error) {
+	resp, err := c.send(ctx, http.MethodPost, "/chat/completions", body, c.stream)
+	if err != nil {
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		head, _ := io.ReadAll(io.LimitReader(resp.Body, 4096)) // 300 code points are at most 1200 bytes
-		return &Error{
-			Message:    fmt.Sprintf("AI 请求失败（HTTP %d）：%s", resp.StatusCode, pystr.Head(pystr.Decode(head), 300)),
+		detail = pystr.Decode(head)
+		return resp.StatusCode, detail, &Error{
+			Message:    fmt.Sprintf("AI 请求失败（HTTP %d）：%s", resp.StatusCode, pystr.Head(detail, 300)),
 			StatusCode: resp.StatusCode,
 		}
 	}
-	return read(resp.Body, func(err error) error {
+	err = read(resp.Body, onDelta, func(err error) error {
 		if stop := interrupted(resp); stop != nil {
 			return stop
 		}
 		return &Error{Message: "读取 AI 响应失败：" + err.Error(), Err: err}
 	})
+	if err != nil {
+		detail = err.Error()
+	}
+	return resp.StatusCode, detail, err
 }
 
 func logUsage(model, session string, u Usage) {

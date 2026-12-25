@@ -342,7 +342,9 @@ func planOperations(plan *pyyaml.Map) []*pyyaml.Map {
 }
 
 // sourceMaterial is the text of the chats to distil, each inside a <chat>
-// tag, clipped to limit. Chats that cannot be read are left out.
+// tag, clipped to limit; a chat cut short still gets its closing tag, so that
+// what follows doesn't read as part of it. Chats that cannot be read are left
+// out.
 func sourceMaterial(v *vault.Vault, chatPaths []string, limit int) string {
 	blocks := []string{}
 	for _, rel := range chatPaths {
@@ -353,7 +355,11 @@ func sourceMaterial(v *vault.Vault, chatPaths []string, limit int) string {
 		}
 		blocks = append(blocks, chatBlock(rel, note.Content))
 	}
-	return clip(strings.Join(blocks, "\n\n"), limit)
+	text := clip(strings.Join(blocks, "\n\n"), limit)
+	if strings.LastIndex(text, "<chat ") > strings.LastIndex(text, "</chat>") {
+		text += "\n</chat>"
+	}
+	return text
 }
 
 // get is dict.get(key, fallback).
