@@ -627,15 +627,9 @@
           "message": "（3/4）正在撰写 Inbox/idea.md…"
         },
         {
-          "event": "proposal",
-          "proposal": {
-            "op": "update",
-            "path": "Inbox/idea.md",
-            "reason": null,
-            "before": "随手记：试试把 PPO 用在机器人上 #idea #rl\n",
-            "base_etag": "50573bcd34643d9bad53",
-            "after": "\n"
-          }
+          "event": "status",
+          "message": "（3/4）Inbox/idea.md 没有收到 AI 写的内容，已跳过，请重新整理或手动修改",
+          "skipped": "Inbox/idea.md"
         },
         {
           "event": "done",

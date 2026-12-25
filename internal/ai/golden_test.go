@@ -229,6 +229,8 @@ func (m *scriptedModel) Complete(_ context.Context, model string, messages []Mes
 	return answer, nil
 }
 
+// odd_values differs from Python on purpose: an empty answer is skipped there,
+// where Python proposed it as the note's new text.
 func TestGoldenAgent(t *testing.T) {
 	g := mustGolden(t)
 	for _, c := range g.Agent {

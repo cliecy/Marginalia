@@ -14,8 +14,9 @@ import (
 	"marginalia/internal/vault/pystr"
 )
 
-// Completer produces a complete chat answer. *Client implements it; tests
-// and other callers may substitute their own.
+// Completer produces a complete chat answer, or an error wrapping ErrCutOff
+// when the answer began but is not whole. *Client implements it; tests and
+// other callers may substitute their own.
 type Completer interface {
 	Complete(ctx context.Context, model string, messages []Message) (string, error)
 }
@@ -44,12 +45,14 @@ const (
 //
 //	{"event":"status","message":"…"}
 //	{"event":"plan","summary":"…","count":3}
+//	{"event":"status","message":"…","skipped":"Knowledge/…md"}
 //	{"event":"proposal","proposal":{…Proposal…}}
 //	{"event":"done","summary":"…","chats":["Chats/…md"]}
 //	{"event":"error","message":"…"}
 type Event struct {
 	Kind     string
 	Message  string    // EventStatus, EventError
+	Skipped  string    // EventStatus: the note that was planned but not written, if any
 	Summary  string    // EventPlan, EventDone: the plan's one-line summary
 	Count    int       // EventPlan: number of planned operations
 	Proposal *Proposal // EventProposal
@@ -66,7 +69,8 @@ func (e Event) MarshalJSON() ([]byte, error) {
 		return marshalJSON(struct {
 			Event   string `json:"event"`
 			Message string `json:"message"`
-		}{e.Kind, e.Message})
+			Skipped string `json:"skipped,omitempty"`
+		}{e.Kind, e.Message, e.Skipped})
 	case EventPlan:
 		return marshalJSON(struct {
 			Event   string `json:"event"`
@@ -137,6 +141,11 @@ type AgentRequest struct {
 // written to a non-note path, or when a rewrite leaves a note unchanged;
 // create and update are corrected to match whether the note exists. Only the
 // first MaxAgentOperations operations are considered.
+//
+// A note that is too long to rewrite, or whose new text comes back empty or
+// cut off, is skipped with a status event that names it in Skipped, and the
+// run goes on with the other operations. The writer of the later notes is told
+// not to remove text that was meant for the skipped ones.
 //
 // budget is the context size in characters (config AISettings.VaultCharBudget);
 // with chats to distil, half of it goes to the chats and half to the vault.
@@ -217,6 +226,12 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 	// not the vault map: it writes one note the planner already chose.
 	writer := material + WritePrompt + overview.String()
 
+	var skipped []string
+	skip := func(index int, path, why string) error {
+		skipped = append(skipped, path)
+		status := fmt.Sprintf("（%d/%d）%s %s", index+1, len(operations), path, why)
+		return emit(Event{Kind: EventStatus, Message: status, Skipped: path})
+	}
 	for index, op := range operations[:min(len(operations), MaxAgentOperations)] {
 		proposal, err := propose(v, op)
 		if err != nil {
@@ -227,8 +242,7 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 		}
 		if proposal.Op == OpUpdate && pystr.Len(proposal.Before) > focusNoteLimit {
 			// The writer would see a clipped note and drop the rest of it.
-			status := fmt.Sprintf("（%d/%d）%s 太长，AI 看不到全文，已跳过，请手动修改", index+1, len(operations), proposal.Path)
-			if err := emit(Event{Kind: EventStatus, Message: status}); err != nil {
+			if err := skip(index, proposal.Path, "太长，AI 看不到全文，已跳过，请手动修改"); err != nil {
 				return err
 			}
 			continue
@@ -246,10 +260,22 @@ func RunAgent(ctx context.Context, llm Completer, v *vault.Vault, budget int, re
 			answer, err := llm.Complete(ctx, req.Model, []Message{
 				system,
 				{Role: RoleUser, Content: writer +
-					"\n\n## 你要写的笔记：" + proposal.Path + "\n要求：" + instructions + "\n\n" + existing},
+					"\n\n## 你要写的笔记：" + proposal.Path + "\n要求：" + instructions + skippedNote(skipped) + "\n\n" + existing},
 			})
-			if err != nil {
+			why := ""
+			switch {
+			case errors.Is(err, ErrCutOff):
+				why = "没有写完，已跳过，请重新整理或手动修改。原因：" + err.Error()
+			case err != nil:
 				return err
+			case blankNote(answer):
+				why = "没有收到 AI 写的内容，已跳过，请重新整理或手动修改"
+			}
+			if why != "" {
+				if err := skip(index, proposal.Path, why); err != nil {
+					return err
+				}
+				continue
 			}
 			proposal.After = StripFence(answer)
 			if proposal.BaseETag != nil && pystr.Strip(proposal.After) == pystr.Strip(proposal.Before) {
@@ -382,7 +408,21 @@ func text(v any) string {
 var (
 	fencedJSONRE = regexp.MustCompile("(?s)```(?:json)?[" + pystr.SpaceClass + "]*(\\{.*\\})[" + pystr.SpaceClass + "]*```")
 	fencedNoteRE = regexp.MustCompile("\\A```(?:markdown|md)?[" + pystr.SpaceClass + "]*\n((?s:.*))\n```\\z")
+	// Nothing, or an opening fence with nothing after it but its closing one.
+	// The info string of a backtick fence has no backticks: ```x``` is text.
+	emptyNoteRE = regexp.MustCompile("(?i)\\A(?:(?:`{3,}[^`\n]*|`{3,}(?:markdown|md)`{3,}|~{3,}[^\n]*)(?:\n[" + pystr.SpaceClass + "]*(?:`{3,}|~{3,})?)?)?\\z")
+	zeroWidth   = strings.NewReplacer("\ufeff", "", "\u200b", "")
 )
+
+// skippedNote tells the writer which planned notes were not written, or is ""
+// when there are none.
+func skippedNote(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	return "\n\n注意：本次计划里的 " + strings.Join(paths, "、") + " 没有写成。原本要放进这些笔记的内容必须留在原处：" +
+		"如果它现在就在你要写的这篇笔记里，请原样保留，不要删掉，也不要只换成链接。"
+}
 
 // ExtractJSON parses the JSON object in a model's answer: the content of a
 // ```json fence when there is one, else the text from the first "{" to the
@@ -421,4 +461,10 @@ func StripFence(answer string) string {
 		s = m[1]
 	}
 	return pystr.Strip(s) + "\n"
+}
+
+// blankNote reports whether a written note has no text: nothing at all, only
+// characters nobody can see, or only an empty code block.
+func blankNote(answer string) bool {
+	return emptyNoteRE.MatchString(pystr.Strip(StripFence(zeroWidth.Replace(answer))))
 }
