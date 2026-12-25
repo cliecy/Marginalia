@@ -78,8 +78,9 @@ type streamChunk struct {
 type turnStreamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   any `json:"content"`
-			ToolCalls []struct {
+			Content          any `json:"content"`
+			ReasoningContent any `json:"reasoning_content"`
+			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
 				Type     string `json:"type"`
@@ -158,7 +159,8 @@ func cutOff(finishReason string) bool {
 // readTurnStream parses an OpenAI SSE completion stream that may include both
 // text deltas and incremental tool_calls fragments indexed by choice.delta.tool_calls[].index.
 func readTurnStream(body io.Reader, onDelta func(string) error, readErr func(error) error) (TurnResult, error) {
-	var content strings.Builder
+	var content, reasoning strings.Builder
+	var hasReasoning bool
 	var calls []ToolCall
 	var seen []bool
 	var finishReason string
@@ -183,6 +185,10 @@ func readTurnStream(body io.Reader, onDelta func(string) error, readErr func(err
 						return err
 					}
 				}
+			}
+			if delta, ok := choice.Delta.ReasoningContent.(string); ok {
+				hasReasoning = true
+				reasoning.WriteString(delta)
 			}
 			for _, tc := range choice.Delta.ToolCalls {
 				if tc.Index < 0 {
@@ -220,12 +226,17 @@ func readTurnStream(body io.Reader, onDelta func(string) error, readErr func(err
 		}
 		compact = append(compact, tc)
 	}
-	return TurnResult{
+	res := TurnResult{
 		Content:      content.String(),
 		ToolCalls:    compact,
 		FinishReason: finishReason,
 		Usage:        usage,
-	}, err
+	}
+	if hasReasoning {
+		text := reasoning.String()
+		res.Reasoning = &text
+	}
+	return res, err
 }
 
 func scanSSE(body io.Reader, readErr func(error) error, onChunk func(data string) error) error {

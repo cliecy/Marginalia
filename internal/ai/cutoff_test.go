@@ -367,6 +367,9 @@ func TestChatCutOffTurnKeepsWholeCalls(t *testing.T) {
 			if c.calls[len(c.calls)-2] == "write_note" && !strings.Contains(results, "一次只改一篇笔记") {
 				t.Errorf("the model is not told to send fewer calls: %q", results)
 			}
+			if strings.Contains(results, "先写一部分") && !strings.Contains(results, "已有的笔记请用 edit_note 一节一节地改") {
+				t.Errorf("the model is told to write part of an existing note: %q", results)
+			}
 			if c.calls[0] == "delete_note" && !strings.Contains(results, "没有执行删除") {
 				t.Errorf("the model is not told why the deletion was refused: %q", results)
 			}

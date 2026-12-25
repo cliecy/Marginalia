@@ -122,6 +122,7 @@ type Client struct {
 	http            *http.Client
 	models          timeouts // overridable in tests
 	stream          timeouts
+	wantsReasoning  bool         // see wantsReasoning
 	rejectsCacheKey atomic.Bool  // the service refuses prompt_cache_key
 	acceptsCacheKey acceptedKeys // conversations in which it took prompt_cache_key
 }
@@ -138,6 +139,7 @@ func NewClient(opts Options) *Client {
 		models:       modelsTimeouts,
 		stream:       streamTimeouts,
 	}
+	c.wantsReasoning = wantsReasoning(c.baseURL)
 	if c.apiKey == nil {
 		c.apiKey = func() string { return "" }
 	}
@@ -148,6 +150,16 @@ func NewClient(opts Options) *Client {
 		c.http = &http.Client{Transport: sharedTransport()}
 	}
 	return c
+}
+
+// wantsReasoning reports whether the service at baseURL asks for the reasoning
+// of earlier turns. Only DeepSeek's own API does so in its documentation: a
+// request with tools has to carry the reasoning_content of the turns before it,
+// or is refused with a 400 (https://api-docs.deepseek.com/guides/thinking_mode).
+// Other services may send reasoning_content too, but never get it back.
+func wantsReasoning(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	return err == nil && strings.EqualFold(u.Hostname(), "api.deepseek.com")
 }
 
 // NewFromSettings returns a client for the AI section of s. The key is read
@@ -349,6 +361,9 @@ type ToolMessage struct {
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 	Name       string     `json:"name,omitempty"`
+	// ReasoningContent is TurnResult.Reasoning of an assistant turn, for the
+	// service and model that produced it. nil sends no field.
+	ReasoningContent *string `json:"reasoning_content,omitempty"`
 }
 
 // textToolMessage builds a ToolMessage carrying plain text content.
@@ -370,6 +385,13 @@ type TurnResult struct {
 	ToolCalls    []ToolCall
 	FinishReason string
 	Usage        Usage
+	// Reasoning is the model's reasoning when the service wants it back with
+	// the results of the tool calls, else nil. It is not for the user, the
+	// chat file or the log.
+	Reasoning *string
+	// Accepted is whether the service took the request (HTTP 200), even when
+	// the answer then broke off.
+	Accepted bool
 }
 
 // sessionKey carries the conversation or agent session ID through context.
@@ -516,8 +538,12 @@ func (c *Client) StreamTurn(ctx context.Context, model string, messages []ToolMe
 	err := c.streamChat(ctx, r, onDelta, func(body io.Reader, onDelta func(string) error, readErr func(error) error) error {
 		var rerr error
 		res, rerr = readTurnStream(body, onDelta, readErr)
+		res.Accepted = true
 		return rerr
 	})
+	if !c.wantsReasoning {
+		res.Reasoning = nil
+	}
 	if err == nil {
 		logUsage(model, SessionFromContext(ctx), res.Usage)
 	}

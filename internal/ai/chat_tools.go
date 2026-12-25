@@ -173,11 +173,36 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 	}
 
 	hitToolLimit := false
+	keepReasoning := true
+	// ask sends msgs. When a request that carries reasoning is refused, it is
+	// sent once more without, and none is sent again if that is accepted.
+	ask := func(tools []ToolDef, onDelta func(string) error) (TurnResult, error) {
+		res, err := llm.StreamTurn(ctx, p.model, msgs, tools, onDelta)
+		plain := withoutReasoning(msgs)
+		if plain == nil || !isToolUnsupportedErr(err) {
+			return res, err
+		}
+		again, retryErr := llm.StreamTurn(ctx, p.model, plain, tools, onDelta)
+		switch {
+		case retryErr == nil:
+			msgs, keepReasoning = plain, false
+			return again, nil
+		case ctx.Err() != nil:
+			return again, ctx.Err()
+		case again.Accepted:
+			return again, retryErr
+		case isToolUnsupportedErr(retryErr) && (namesReasoning(err) || !namesReasoning(retryErr)):
+			return again, retryErr
+		}
+		// The second try only missed the reasoning, or met a busy or
+		// unreachable service, which says nothing about the request.
+		return res, err
+	}
 	for round := range maxChatToolRounds {
 		needSep := round > 0 && emittedText.Len() > 0 && !strings.HasSuffix(emittedText.String(), "\n\n")
 		onDelta := deltaHandler(needSep)
 
-		res, err := llm.StreamTurn(ctx, p.model, msgs, tools, onDelta)
+		res, err := ask(tools, onDelta)
 		if err != nil {
 			if toolsEnabled && round == 0 && !emitted && isToolUnsupportedErr(err) {
 				toolsEnabled = false
@@ -201,11 +226,15 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 			c := res.Content
 			contentPtr = &c
 		}
-		msgs = append(msgs, ToolMessage{
+		turn := ToolMessage{
 			Role:      RoleAssistant,
 			Content:   contentPtr,
 			ToolCalls: res.ToolCalls,
-		})
+		}
+		if keepReasoning {
+			turn.ReasoningContent = res.Reasoning
+		}
+		msgs = append(msgs, turn)
 
 		for i, tc := range res.ToolCalls {
 			if err := emitChecked(ChatEvent{Status: ws.statusFor(tc)}); err != nil {
@@ -233,7 +262,7 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 	if hitToolLimit {
 		// Without tools the model can only answer: a call made here would be lost.
 		onDelta := deltaHandler(emittedText.Len() > 0 && !strings.HasSuffix(emittedText.String(), "\n\n"))
-		res, err := llm.StreamTurn(ctx, p.model, msgs, nil, onDelta)
+		res, err := ask(nil, onDelta)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -255,6 +284,26 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 		}
 	}
 	return nil
+}
+
+// withoutReasoning returns a copy of msgs without the reasoning, or nil when
+// they have none.
+func withoutReasoning(msgs []ToolMessage) []ToolMessage {
+	var plain []ToolMessage
+	for i, m := range msgs {
+		if m.ReasoningContent == nil {
+			continue
+		}
+		if plain == nil {
+			plain = append(plain, msgs...)
+		}
+		plain[i].ReasoningContent = nil
+	}
+	return plain
+}
+
+func namesReasoning(err error) bool {
+	return strings.Contains(err.Error(), "reasoning_content")
 }
 
 func isToolUnsupportedErr(err error) bool {
@@ -511,7 +560,7 @@ func refuseCutOff(res TurnResult, i int) error {
 	case name == "delete_note":
 		return errors.New("这次回答没有写完就中断了，后面的修改可能丢失，为了不丢内容，没有执行删除。请先完成其他修改，再单独调用 delete_note")
 	case i == len(res.ToolCalls)-1:
-		return errors.New("这次回答没有写完就中断了，这个调用的参数可能不完整，没有执行。请重新调用，并减少每次回答里的调用，例如一次只改一篇笔记；内容很长时先写一部分，再用 edit_note 补充")
+		return errors.New("这次回答没有写完就中断了，这个调用的参数可能不完整，没有执行。请重新调用，并减少每次回答里的调用，例如一次只改一篇笔记。新笔记内容很长时先写一部分，再用 edit_note 补充；已有的笔记请用 edit_note 一节一节地改，不要用 write_note 只写一部分")
 	}
 	return nil
 }
