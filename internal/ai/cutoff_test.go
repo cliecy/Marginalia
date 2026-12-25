@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"marginalia/internal/vault"
 )
 
 func finishEvent(reason string) string {
@@ -374,5 +376,138 @@ func TestChatCutOffTurnKeepsWholeCalls(t *testing.T) {
 				t.Errorf("the model is not told why the deletion was refused: %q", results)
 			}
 		})
+	}
+}
+
+// runPlan runs a plan, answering every writing request with a short note, and
+// returns the events and the writing requests.
+func runPlan(t *testing.T, v *vault.Vault, ops ...map[string]any) (events []Event, prompts []string) {
+	t.Helper()
+	plan, _ := json.Marshal(map[string]any{"summary": "s", "operations": ops})
+	f := newFakeOpenAI(t)
+	f.setChat(func(w http.ResponseWriter, _ *http.Request, body chatRequest) {
+		prompt := body.Messages[1].Content
+		if strings.Contains(prompt, PlanPrompt) {
+			writeSSE(w, deltaEvent(string(plan))+doneEvent)
+			return
+		}
+		prompts = append(prompts, prompt)
+		writeSSE(w, deltaEvent("# 新")+doneEvent)
+	})
+	err := RunAgent(context.Background(), f.client("k"), v, 200000, AgentRequest{Task: "x"},
+		func(e Event) error { events = append(events, e); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events, prompts
+}
+
+func planOp(op, path string) map[string]any { return map[string]any{"op": op, "path": path} }
+
+// written lists the proposals and skipped the notes named in Skipped.
+func outcomeOf(events []Event) (written, skipped string) {
+	var w, s []string
+	for _, e := range events {
+		if e.Proposal != nil {
+			w = append(w, e.Proposal.Op+" "+e.Proposal.Path)
+		}
+		if e.Skipped != "" {
+			s = append(s, e.Skipped)
+		}
+	}
+	return strings.Join(w, ","), strings.Join(s, ",")
+}
+
+// A knowledge map that is too long is skipped in every run. No text is meant
+// for it, so it does not count as a missing note.
+func TestAgentLongIndexIsNotAMissingNote(t *testing.T) {
+	v := agentVault(t)
+	long := strings.Repeat("长", focusNoteLimit+1)
+	for _, p := range []string{"index.md", "Knowledge/b.md"} {
+		if _, err := v.WriteNote(p, long, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, prompts := runPlan(t, v, planOp("update", "index.md"), planOp("create", "Knowledge/new.md"))
+	if w, s := outcomeOf(events); w != "create Knowledge/new.md" || s != "" {
+		t.Errorf("proposals %q, skipped %q", w, s)
+	}
+	if want := "（1/2）index.md 太长，AI 看不到全文，已跳过，请手动修改"; events[2].Message != want {
+		t.Errorf("status %q, want %q", events[2].Message, want)
+	}
+	if strings.Contains(prompts[0], "没有写成") {
+		t.Error("the writer is told about the knowledge map")
+	}
+	events, _ = runPlan(t, v, planOp("update", "Knowledge/b.md"))
+	if _, s := outcomeOf(events); s != "Knowledge/b.md" {
+		t.Errorf("skipped %q", s)
+	}
+}
+
+// A planned note that the app cannot write is reported before anything is
+// written, so that the text meant for it stays where it is.
+func TestAgentReportsPlannedNotesItCannotWrite(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		op           map[string]any
+		skipped, why string
+	}{
+		{"outside the vault", planOp("create", "../evil.md"), "../evil.md", "路径无效"},
+		{"no path", map[string]any{"op": "create"}, "（没有路径）", "路径无效"},
+		{"not a string", map[string]any{"op": "create", "path": 123}, "123", "路径无效"},
+		{"not a note", planOp("create", "data/table.csv"), "data/table.csv", "不是 Markdown 笔记"},
+		{"update without .md", planOp("update", "Knowledge/Part"), "Knowledge/Part", "不是 Markdown 笔记"},
+		{"new chat", planOp("create", "Chats/new.md"), "Chats/new.md", "对话文件夹"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			events, prompts := runPlan(t, agentVault(t), planOp("update", "Knowledge/b.md"), c.op)
+			w, s := outcomeOf(events)
+			if w != "update Knowledge/b.md" || s != c.skipped {
+				t.Errorf("proposals %q, skipped %q, want %q", w, s, c.skipped)
+			}
+			if m := events[2].Message; !strings.HasPrefix(m, "（2/2）") || !strings.Contains(m, c.why) {
+				t.Errorf("status %q", m)
+			}
+			if len(prompts) != 1 || !strings.Contains(prompts[0], c.skipped+" 没有写成") {
+				t.Error("the writer is not told")
+			}
+		})
+	}
+	t.Run("past the limit", func(t *testing.T) {
+		ops := []map[string]any{planOp("update", "Knowledge/b.md")}
+		for range MaxAgentOperations - 1 {
+			ops = append(ops, planOp("delete", "Inbox/old.md"))
+		}
+		ops = append(ops, planOp("create", "Knowledge/Part.md"), planOp("delete", "Inbox/a.md"))
+		events, prompts := runPlan(t, agentVault(t), ops...)
+		w, s := outcomeOf(events)
+		if s != "Knowledge/Part.md" || !strings.Contains(events[2].Message, "15") || strings.Contains(w, "Part") || strings.Contains(w, "Inbox/a.md") {
+			t.Errorf("proposals %q, skipped %q, status %q", w, s, events[2].Message)
+		}
+		if !strings.Contains(prompts[0], "Knowledge/Part.md 没有写成") {
+			t.Error("the writer is not told")
+		}
+	})
+	t.Run("protected files stay silent", func(t *testing.T) {
+		v := agentVault(t)
+		if _, err := v.WriteNote("Chats/c.md", "x\n", nil); err != nil {
+			t.Fatal(err)
+		}
+		events, _ := runPlan(t, v, planOp("update", "Chats/c.md"), planOp("update", "AGENTS.md"), planOp("delete", "Missing.md"))
+		if len(events) != 3 {
+			t.Errorf("events %+v", events)
+		}
+	})
+}
+
+func TestAgentAddsMissingExtension(t *testing.T) {
+	for path, want := range map[string]string{
+		"Knowledge/Part": "create Knowledge/Part.md", "Knowledge/GPT-4.1": "create Knowledge/GPT-4.1.md",
+		"Knowledge/b": "update Knowledge/b.md", "Knowledge/Part.md": "create Knowledge/Part.md",
+	} {
+		events, prompts := runPlan(t, agentVault(t), planOp("create", path))
+		if w, s := outcomeOf(events); w != want || s != "" || len(prompts) != 1 {
+			t.Errorf("%s: proposals %q, skipped %q", path, w, s)
+		}
 	}
 }

@@ -122,13 +122,46 @@ const step = (text, tone = "wait", note) => ({ id: ++stepSeq, text, tone, note }
 /** Whether applying a change takes text out of a note. A changed line counts: its old text goes. */
 const removesText = (p) => p.op === "delete" || (p.op === "update" && diffStats(p.before, p.after).removed > 0);
 
+/** The path a change can only use once something else has left it, and the path a change frees. */
+const needsPath = (p) => (p.op === "move" ? p.to : p.op === "create" ? p.path : null);
+const freesPath = (p) => (p.op === "move" || p.op === "delete" ? p.path : null);
+
+/**
+ * The changes to leave unselected when some planned text may not have been
+ * written: those that remove text, and those that need a path which another
+ * unselected change would have freed.
+ */
+function heldBack(found) {
+  const held = new Set(found.filter(removesText));
+  for (let size = 0; size !== held.size; ) {
+    size = held.size;
+    const kept = new Set([...held].map(freesPath).filter(Boolean));
+    found.forEach((p) => kept.has(needsPath(p)) && held.add(p));
+  }
+  return held;
+}
+
+/** The default selection; `careful` once a planned note is missing. */
+function selection(found, careful) {
+  const held = careful ? heldBack(found) : new Set();
+  return new Set(found.flatMap((p, i) => (held.has(p) ? [] : [i])));
+}
+
+/** Tells which changes were left unselected, "" for none. */
+function heldBackNote(found) {
+  const held = [...heldBack(found)];
+  if (!held.length) return "";
+  const paths = held.some((p) => !removesText(p)) ? "要用到这些路径的移动和新建也没有勾选。" : "";
+  return `删除笔记和改动了原有文字的修改（哪怕只是更新日期）默认没有勾选，${paths}请看过差异后自己勾选`;
+}
+
+/** Whether some planned text may be in no note: one was skipped, or the run did not get to its end. */
+const unfinished = (s) => s.skipped > 0 || !!s.error || s.stopped;
+
 /** The last line of a finished run. */
 function outcome(found, skipped) {
   const missing = skipped ? `，${skipped} 篇笔记没有写成` : "";
-  if (found.length) {
-    const unselected = skipped && found.some(removesText) ? "。会删掉内容的修改默认没有勾选，请先确认内容没有丢" : "";
-    return `生成了 ${found.length} 项修改，等你确认${missing}${unselected}`;
-  }
+  if (found.length) return `生成了 ${found.length} 项修改，等你确认${missing}`;
   return skipped ? `没有可用的修改${missing}` : "看过了，这次不需要修改";
 }
 
@@ -145,8 +178,8 @@ function cancelRun() {
  * reviewable change (selected by default), done → the final summary,
  * error → the failure.
  *
- * A note the agent had to skip may be the one that text was to be moved into,
- * so once there is one, changes that remove text are left for the reader to
+ * A note the agent had to skip, or did not get to, may be the one that text was
+ * to be moved into, so then changes that remove text are left for the reader to
  * select.
  */
 async function runAgent(run, vaultKey) {
@@ -182,7 +215,7 @@ async function runAgent(run, vaultKey) {
         if (event.event === "status" && event.skipped) {
           update((s) => ({
             skipped: s.skipped + 1,
-            selected: new Set([...s.selected].filter((i) => !removesText(found[i]))),
+            selected: selection(found, true),
             steps: [...settle(s.steps, "aside"), step(event.message, "bad")],
           }));
         } else if (event.event === "status") {
@@ -195,11 +228,7 @@ async function runAgent(run, vaultKey) {
           }));
         } else if (event.event === "proposal") {
           found.push(event.proposal);
-          const index = found.length - 1;
-          update((s) => {
-            const on = !(s.skipped && removesText(event.proposal));
-            return { proposals: [...found], selected: on ? new Set([...s.selected, index]) : s.selected, steps: settle(s.steps) };
-          });
+          update((s) => ({ proposals: [...found], selected: selection(found, s.skipped > 0), steps: settle(s.steps) }));
         } else if (event.event === "done") {
           if (event.summary) update({ summary: event.summary });
         } else if (event.event === "error") {
@@ -220,7 +249,14 @@ async function runAgent(run, vaultKey) {
       : stopped
         ? step("已停止", "aside")
         : step(outcome(found, s.skipped), s.skipped && !found.length ? "bad" : "ok");
-    return { phase: "review", steps: [...settle(s.steps, failure ? "bad" : stopped ? "aside" : "ok"), tail], error: failure, stopped, endedAt: Date.now() };
+    const end = { phase: "review", error: failure, stopped, endedAt: Date.now() };
+    const careful = unfinished({ ...s, ...end });
+    const note = careful ? heldBackNote(found) : "";
+    return {
+      ...end,
+      selected: selection(found, careful),
+      steps: [...settle(s.steps, failure ? "bad" : stopped ? "aside" : "ok"), tail, ...(note ? [step(note, "aside")] : [])],
+    };
   });
   if (!mountedPages && !stopped) {
     if (failure) toast.err(`整理失败：${failure}`);
@@ -232,7 +268,7 @@ async function runAgent(run, vaultKey) {
 
 /**
  * Writes the selected proposals (POST /api/ai/apply) and tells the app what
- * changed. The run's chats are marked as organized, unless a note was skipped:
+ * changed. The run's chats are marked as organized, unless it is unfinished:
  * what they say may not be in any note yet.
  */
 async function applySelected(ctx) {
@@ -243,7 +279,7 @@ async function applySelected(ctx) {
   try {
     await ctx.flushEdits();
     const operations = chosen.map(({ before, ...op }) => op); // eslint-disable-line no-unused-vars
-    const result = await api.applyChangeset({ summary: s.summary, operations, chats: s.skipped ? [] : s.run?.chats || [] });
+    const result = await api.applyChangeset({ summary: s.summary, operations, chats: unfinished(s) ? [] : s.run?.chats || [] });
     const touched = result?.touched || [];
     update({ phase: "done", applied: chosen, touched });
     toast.ok(`已写入 ${touched.length} 个文件，并提交到 git`);
@@ -840,7 +876,7 @@ export default function Organize({ request, onRequestConsumed }) {
         <div className="org-apply">
           <span className="org-foot-note">
             <Icon name="info" size={12} />
-            {s.skipped > 0 && s.run?.chats?.length > 0 && "有笔记没有写成，来源对话不会标记为已整理。"}
+            {unfinished(s) && s.run?.chats?.length > 0 && `${s.error || s.stopped ? "这次整理没有完成" : "有笔记没有写成"}，来源对话不会标记为已整理。`}
             写入前会再核对一次：生成之后又被改过的笔记不会被覆盖。
           </span>
           <Button variant="ghost" onClick={discard} disabled={applying}>

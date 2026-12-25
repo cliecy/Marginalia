@@ -1165,7 +1165,7 @@
         "properties": {
           "event": { "type": "string", "enum": ["status", "plan", "proposal", "done", "error"] },
           "message": { "type": "string" },
-          "skipped": { "type": "string", "description": "status：计划要写、但因为太长、内容为空或没有写完而跳过的笔记" },
+          "skipped": { "type": "string", "description": "status：计划要写、但因为太长、路径不能写、超过数量上限、内容为空或没有写完而跳过的笔记（知识地图 index.md 太长时不带这个字段）" },
           "summary": { "type": "string" },
           "count": { "type": "integer" },
           "proposal": { "$ref": "#/components/schemas/Proposal" },

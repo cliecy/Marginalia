@@ -227,6 +227,16 @@
         },
         {
           "event": "status",
+          "message": "（7/14）../evil.md 路径无效，已跳过，请重新整理或手动修改",
+          "skipped": "../evil.md"
+        },
+        {
+          "event": "status",
+          "message": "（8/14）data/table.csv 不是 Markdown 笔记，已跳过，请重新整理或手动修改",
+          "skipped": "data/table.csv"
+        },
+        {
+          "event": "status",
           "message": "（1/14）正在撰写 Knowledge/RL/PPO.md…"
         },
         {
@@ -606,6 +616,11 @@
           "event": "plan",
           "summary": null,
           "count": 4
+        },
+        {
+          "event": "status",
+          "message": "（2/4）123 路径无效，已跳过，请重新整理或手动修改",
+          "skipped": "123"
         },
         {
           "event": "status",
