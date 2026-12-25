@@ -48,9 +48,9 @@ func planServer(t *testing.T, plan string) *fakeOpenAI {
 		}
 		var answer string
 		switch {
-		case strings.HasPrefix(body.Messages[1].Content, PlanPrompt):
+		case strings.Contains(body.Messages[1].Content, PlanPrompt):
 			answer = "计划如下：\n```json\n" + plan + "\n```"
-		case strings.HasPrefix(body.Messages[1].Content, WritePrompt):
+		case strings.Contains(body.Messages[1].Content, WritePrompt):
 			_, note, _ := strings.Cut(body.Messages[1].Content, "## 你要写的笔记：")
 			note, _, _ = strings.Cut(note, "\n")
 			answer = "```markdown\n# " + note + "\n\nwritten by AI\n```"
@@ -170,11 +170,25 @@ func TestAgentEndToEnd(t *testing.T) {
 		}
 	}
 	for _, part := range []string{
-		AgentSystemPrompt, "今天是 2026-10-27。", "## 知识库约定\n# 约定",
-		"## 待整理的原始对话\n" + `<chat path="` + chat + `">`,
+		AgentSystemPrompt, "今天是 2026-10-27。", dataNote, "## 知识库约定\n# 约定",
+		"不要修改 Chats/", "不要动 AGENTS.md", "只删除确实已被合并", "保留其中仍然有效的所有信息",
 	} {
 		if !strings.Contains(sharedSys, part) {
 			t.Errorf("shared system prompt lacks %q", part)
+		}
+	}
+	// The chats are data: never in the system message, and first in every
+	// user message so that all requests share them.
+	if strings.Contains(sharedSys, "explain b") {
+		t.Error("the system message carries chat text")
+	}
+	sharedChats, _, _ := strings.Cut(reqs[0].Body.Messages[1].Content, PlanPrompt)
+	if !strings.HasPrefix(sharedChats, "## 待整理的原始对话\n"+`<chat path="`+chat+`">`) || !strings.Contains(sharedChats, "explain b") {
+		t.Errorf("plan request starts with %q", sharedChats)
+	}
+	for i, r := range reqs[1:] {
+		if !strings.HasPrefix(r.Body.Messages[1].Content, sharedChats+WritePrompt) {
+			t.Errorf("write request %d does not start with the shared chats", i+1)
 		}
 	}
 	planUser := reqs[0].Body.Messages[1].Content

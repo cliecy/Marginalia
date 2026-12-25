@@ -78,7 +78,6 @@ type state struct {
 	vault    *vault.Vault
 	git      *gitrepo.Repo
 	ai       *ai.Client
-	sessions *ai.SessionStore
 	mcp      *mcp.Server
 }
 
@@ -319,12 +318,9 @@ func (c *Core) applyLocked(next config.Settings) (retired *gitrepo.Repo) {
 // reconfigures the repository in place, because two repositories on one
 // work tree would commit and sync over each other.
 func (c *Core) build(s config.Settings, prev *state) *state {
-	st := &state{settings: s, ai: ai.NewFromSettings(s), sessions: ai.NewSessionStore()}
+	st := &state{settings: s, ai: ai.NewFromSettings(s)}
 	if prev != nil && prev.settings.NotesDir == s.NotesDir && (prev.git != nil || prev.settings.Git == s.Git) {
 		st.vault, st.git, st.mcp = prev.vault, prev.git, prev.mcp
-		if prev.sessions != nil {
-			st.sessions = prev.sessions
-		}
 		if prev.git != nil && (prev.settings.Git != s.Git || repoChanged(prev)) {
 			prev.git.Reconfigure(c.gitOptions(s, prev.vault))
 		}

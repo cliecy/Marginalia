@@ -2,6 +2,8 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,8 +43,7 @@ type ChatRequest struct {
 	Path      string
 	Selection string
 	Tools     *bool
-	SessionID string
-	Sessions  *SessionStore
+	SessionID string // optional conversation id for the gateway and provider caches (chatSessionID)
 }
 
 // PreparedChat holds the assembled messages and tool configuration ready to
@@ -53,14 +54,10 @@ type PreparedChat struct {
 	model        string
 	sessionID    string
 	toolsEnabled bool
+	plainMsgs    []ToolMessage
 	msgs         []ToolMessage
-	buildPlain   func() []ToolMessage
-	commit       func(finalText string, turnMsgs []ToolMessage, usedTools bool)
 	tools        []ToolDef
 }
-
-// SessionID returns the stable session identifier used for this chat run.
-func (p *PreparedChat) SessionID() string { return p.sessionID }
 
 // PrepareChat validates chat context (such as reading req.Path under ScopeNote)
 // and builds the initial messages and tool configuration.
@@ -74,26 +71,45 @@ func PrepareChat(v *vault.Vault, budget int, req ChatRequest) (*PreparedChat, er
 		toolsEnabled = *req.Tools
 	}
 
-	ps, err := prepareChatSession(v, budget, req, scope, toolsEnabled)
+	base, err := BuildChatMessages(v, budget, req.History, scope, req.Path, req.Selection)
 	if err != nil {
 		return nil, err
 	}
-
-	var tools []ToolDef
-	if toolsEnabled {
-		tools = chatToolDefs()
-	}
-
-	return &PreparedChat{
+	p := &PreparedChat{
 		v:            v,
 		model:        req.Model,
-		sessionID:    ps.sessionID,
+		sessionID:    chatSessionID(v, req.SessionID, req.History),
 		toolsEnabled: toolsEnabled,
-		msgs:         ps.msgs,
-		buildPlain:   ps.buildPlain,
-		commit:       ps.commit,
-		tools:        tools,
-	}, nil
+		plainMsgs:    make([]ToolMessage, len(base)),
+	}
+	for i, m := range base {
+		p.plainMsgs[i] = textToolMessage(m.Role, m.Content)
+	}
+	p.msgs = p.plainMsgs
+	if toolsEnabled {
+		// The tool rules never change, so they go before everything that does.
+		system := BaseSystem + "\n\n" + ChatToolsPrompt + strings.TrimPrefix(base[0].Content, BaseSystem)
+		p.msgs = append([]ToolMessage{textToolMessage(RoleSystem, system)}, p.plainMsgs[1:]...)
+		p.tools = chatToolDefs()
+	}
+	return p, nil
+}
+
+// chatSessionID names the conversation for the X-Session-Id header and
+// prompt_cache_key: the client's session_id or, without one, a hash of the
+// vault folder and the first question. Conversations that open with the same
+// words share that hash, so it must never be used to look anything up.
+func chatSessionID(v *vault.Vault, explicit string, history []Message) string {
+	if id := sanitizeSessionID(explicit); id != "" {
+		return id
+	}
+	for _, m := range history {
+		if m.Role == RoleUser {
+			sum := sha256.Sum256([]byte(v.Root() + "\x00" + m.Content))
+			return "marginalia-chat-" + hex.EncodeToString(sum[:16])
+		}
+	}
+	return ""
 }
 
 // RunChat runs a streaming chat conversation, automatically executing read-only
@@ -109,13 +125,9 @@ func RunChat(ctx context.Context, llm TurnStreamer, v *vault.Vault, budget int, 
 	return p.Run(ctx, llm, emit)
 }
 
-const toolLimitWrapPrompt = "（已达到单轮工具调用上限，请不再调用工具，直接根据前面已获取的信息总结回复或说明修改建议。）"
-
 // Run executes the prepared chat session against llm and streams ChatEvents to emit.
 func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(ChatEvent) error) error {
-	if p.sessionID != "" && SessionFromContext(ctx) == "" {
-		ctx = WithSession(ctx, p.sessionID)
-	}
+	ctx = WithSession(ctx, p.sessionID)
 	ws := newChatWorkspace(p.v)
 	msgs := append([]ToolMessage(nil), p.msgs...)
 	tools := p.tools
@@ -123,7 +135,6 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 
 	var emitted bool
 	var emittedText strings.Builder
-	var turnMsgs []ToolMessage
 
 	emitChecked := func(ev ChatEvent) error {
 		emitted = true
@@ -158,19 +169,17 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 			if toolsEnabled && round == 0 && !emitted && isToolUnsupportedErr(err) {
 				toolsEnabled = false
 				tools = nil
-				msgs = p.buildPlain()
-				res, err = llm.StreamTurn(ctx, p.model, msgs, nil, onDelta)
+				msgs = p.plainMsgs
+				_, err = llm.StreamTurn(ctx, p.model, msgs, nil, onDelta)
 				if err != nil {
 					return err
 				}
-				turnMsgs = append(turnMsgs, textToolMessage(RoleAssistant, res.Content))
 				break
 			}
 			return err
 		}
 
 		if !toolsEnabled || len(res.ToolCalls) == 0 {
-			turnMsgs = append(turnMsgs, textToolMessage(RoleAssistant, res.Content))
 			break
 		}
 
@@ -179,27 +188,23 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 			c := res.Content
 			contentPtr = &c
 		}
-		assistantMsg := ToolMessage{
+		msgs = append(msgs, ToolMessage{
 			Role:      RoleAssistant,
 			Content:   contentPtr,
 			ToolCalls: res.ToolCalls,
-		}
-		msgs = append(msgs, assistantMsg)
-		turnMsgs = append(turnMsgs, assistantMsg)
+		})
 
 		for _, tc := range res.ToolCalls {
 			if err := emitChecked(ChatEvent{Status: ws.statusFor(tc)}); err != nil {
 				return err
 			}
 			out := ws.exec(tc)
-			toolMsg := ToolMessage{
+			msgs = append(msgs, ToolMessage{
 				Role:       RoleTool,
 				ToolCallID: tc.ID,
 				Name:       tc.Function.Name,
 				Content:    &out,
-			}
-			msgs = append(msgs, toolMsg)
-			turnMsgs = append(turnMsgs, toolMsg)
+			})
 		}
 
 		if round == maxChatToolRounds-1 {
@@ -208,13 +213,9 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 	}
 
 	if hitToolLimit {
-		// Keep the same tools slice instead of passing nil so the prompt cache
-		// accumulated over the tool rounds stays warm for the final summary.
-		wrapMsg := textToolMessage(RoleUser, toolLimitWrapPrompt)
-		msgs = append(msgs, wrapMsg)
-		turnMsgs = append(turnMsgs, wrapMsg)
+		// Without tools the model can only answer: a call made here would be lost.
 		onDelta := deltaHandler(emittedText.Len() > 0 && !strings.HasSuffix(emittedText.String(), "\n\n"))
-		res, err := llm.StreamTurn(ctx, p.model, msgs, tools, onDelta)
+		res, err := llm.StreamTurn(ctx, p.model, msgs, nil, onDelta)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -222,19 +223,11 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 			if !isToolUnsupportedErr(err) {
 				return err
 			}
-			const fallback = "已达到单轮工具调用上限，请查看下方的修改建议或继续提问。"
-			if err := onDelta(fallback); err != nil {
+		}
+		if err != nil || res.Content == "" {
+			if err := onDelta("已达到单轮工具调用上限，请查看下方的修改建议或继续提问。"); err != nil {
 				return err
 			}
-			turnMsgs = append(turnMsgs, textToolMessage(RoleAssistant, fallback))
-		} else if res.Content == "" {
-			const fallback = "已达到单轮工具调用上限，请查看下方的修改建议或继续提问。"
-			if err := onDelta(fallback); err != nil {
-				return err
-			}
-			turnMsgs = append(turnMsgs, textToolMessage(RoleAssistant, fallback))
-		} else {
-			turnMsgs = append(turnMsgs, textToolMessage(RoleAssistant, res.Content))
 		}
 	}
 
@@ -242,9 +235,6 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 		if err := emitChecked(ChatEvent{Proposal: prop}); err != nil {
 			return err
 		}
-	}
-	if p.commit != nil {
-		p.commit(emittedText.String(), turnMsgs, toolsEnabled)
 	}
 	return nil
 }

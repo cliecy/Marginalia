@@ -508,47 +508,40 @@ func (c *Client) StreamTurn(ctx context.Context, model string, messages []ToolMe
 	return res, err
 }
 
+// streamChat posts body and hands the event stream to read. withoutCacheKey is
+// the same request without prompt_cache_key (nil when body has none): it is
+// sent once when the service answers 400 or 422, because services that refuse
+// the field don't always name it. Only when that works is the field left out
+// from then on; any other cause fails again and is reported.
 func (c *Client) streamChat(ctx context.Context, body, withoutCacheKey any, read func(io.Reader, func(error) error) error) error {
 	resp, err := c.send(ctx, http.MethodPost, "/chat/completions", body, c.stream)
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode != http.StatusOK {
-		head, _ := io.ReadAll(io.LimitReader(resp.Body, 4096)) // 300 code points are at most 1200 bytes
+	if withoutCacheKey != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
 		resp.Body.Close()
-		detail := pystr.Decode(head)
-		if withoutCacheKey != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && looksLikeCacheKeyRejection(detail) {
-			c.rejectsCacheKey.Store(true)
-			return c.streamChat(ctx, withoutCacheKey, nil, read)
+		resp, err = c.send(ctx, http.MethodPost, "/chat/completions", withoutCacheKey, c.stream)
+		if err != nil {
+			return err
 		}
-		return &Error{
-			Message:    fmt.Sprintf("AI 请求失败（HTTP %d）：%s", resp.StatusCode, pystr.Head(detail, 300)),
-			StatusCode: resp.StatusCode,
+		if resp.StatusCode == http.StatusOK {
+			c.rejectsCacheKey.Store(true)
 		}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		head, _ := io.ReadAll(io.LimitReader(resp.Body, 4096)) // 300 code points are at most 1200 bytes
+		return &Error{
+			Message:    fmt.Sprintf("AI 请求失败（HTTP %d）：%s", resp.StatusCode, pystr.Head(pystr.Decode(head), 300)),
+			StatusCode: resp.StatusCode,
+		}
+	}
 	return read(resp.Body, func(err error) error {
 		if stop := interrupted(resp); stop != nil {
 			return stop
 		}
 		return &Error{Message: "读取 AI 响应失败：" + err.Error(), Err: err}
 	})
-}
-
-func looksLikeCacheKeyRejection(detail string) bool {
-	lower := strings.ToLower(detail)
-	if strings.Contains(lower, "prompt_cache_key") {
-		return true
-	}
-	if strings.Contains(lower, "tool") {
-		return false
-	}
-	for _, needle := range []string{"unknown field", "unrecognized", "extra_forbidden", "additional properties", "extra inputs are not permitted"} {
-		if strings.Contains(lower, needle) {
-			return true
-		}
-	}
-	return false
 }
 
 func logUsage(model, session string, u Usage) {

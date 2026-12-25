@@ -28,10 +28,17 @@ type streamUsage struct {
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 }
 
-func (u *streamUsage) toUsage() Usage {
-	if u == nil {
-		return Usage{}
+// readUsage updates usage from the usage field of a chunk. The counts are only
+// logged, so a field of an unexpected shape is ignored instead of failing the
+// chunk, which may carry answer text.
+func readUsage(raw json.RawMessage, usage *Usage) {
+	var u *streamUsage
+	if len(raw) > 0 && json.Unmarshal(raw, &u) == nil && u != nil {
+		*usage = u.toUsage()
 	}
+}
+
+func (u *streamUsage) toUsage() Usage {
 	cached := u.CacheReadInputTokens
 	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > cached {
 		cached = u.PromptTokensDetails.CachedTokens
@@ -64,7 +71,7 @@ type streamChunk struct {
 			Content any `json:"content"`
 		} `json:"delta"`
 	} `json:"choices"`
-	Usage *streamUsage    `json:"usage"`
+	Usage json.RawMessage `json:"usage"`
 	Error json.RawMessage `json:"error"`
 }
 type turnStreamChunk struct {
@@ -83,7 +90,7 @@ type turnStreamChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *streamUsage    `json:"usage"`
+	Usage json.RawMessage `json:"usage"`
 	Error json.RawMessage `json:"error"`
 }
 
@@ -114,9 +121,7 @@ func readStreamUsage(body io.Reader, onDelta func(string) error, readErr func(er
 				return &Error{Message: "AI 返回错误：" + msg}
 			}
 		}
-		if chunk.Usage != nil {
-			usage = chunk.Usage.toUsage()
-		}
+		readUsage(chunk.Usage, &usage)
 		for _, choice := range chunk.Choices {
 			if delta, ok := choice.Delta.Content.(string); ok && delta != "" {
 				if err := onDelta(delta); err != nil {
@@ -148,9 +153,7 @@ func readTurnStream(body io.Reader, onDelta func(string) error, readErr func(err
 				return &Error{Message: "AI 返回错误：" + msg}
 			}
 		}
-		if chunk.Usage != nil {
-			usage = chunk.Usage.toUsage()
-		}
+		readUsage(chunk.Usage, &usage)
 		for _, choice := range chunk.Choices {
 			if delta, ok := choice.Delta.Content.(string); ok && delta != "" {
 				content.WriteString(delta)

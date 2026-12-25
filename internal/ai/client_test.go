@@ -698,6 +698,67 @@ func TestStreamSessionHeadersAndCacheKeyFallback(t *testing.T) {
 	}
 }
 
+// Services that refuse prompt_cache_key don't always say so.
+func TestStreamCacheKeyRejectedWithoutNamingIt(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		refuse  func(body map[string]any) bool
+		status  int
+		sent    []bool // prompt_cache_key in each request of two calls
+		wantErr bool
+	}{
+		{"cache key", func(b map[string]any) bool { return b["prompt_cache_key"] != nil }, 400, []bool{true, false, false}, false},
+		{"cache key, 422", func(b map[string]any) bool { return b["prompt_cache_key"] != nil }, 422, []bool{true, false, false}, false},
+		{"another cause", func(map[string]any) bool { return true }, 400, []bool{true, false, true, false}, true},
+		{"not a bad request", func(map[string]any) bool { return true }, 500, []bool{true, true}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeOpenAI(t)
+			var sent []bool
+			f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				sent = append(sent, body["prompt_cache_key"] != nil)
+				if c.refuse(body) {
+					w.WriteHeader(c.status)
+					io.WriteString(w, `{"error":{"message":"Invalid request parameters"}}`)
+					return
+				}
+				writeSSE(w, deltaEvent("ok"))
+			})
+			cl := f.client("magpie")
+			ctx := WithSession(context.Background(), "s")
+			// Stream (organize) and StreamTurn (chat) share the retry.
+			answer, err1 := cl.Complete(ctx, "m", nil)
+			res, err2 := cl.StreamTurn(ctx, "m", nil, nil, nil)
+			if (err1 != nil) != c.wantErr || (err2 != nil) != c.wantErr || !c.wantErr && (answer != "ok" || res.Content != "ok") {
+				t.Errorf("answers %q %q, errors %v, %v", answer, res.Content, err1, err2)
+			}
+			if !reflect.DeepEqual(sent, c.sent) {
+				t.Errorf("prompt_cache_key sent = %v, want %v", sent, c.sent)
+			}
+		})
+	}
+}
+
+// Token counts are only logged: an odd usage value must not cost answer text.
+func TestStreamKeepsTextWithOddUsage(t *testing.T) {
+	for _, usage := range []string{
+		`{"prompt_tokens":"12"}`, `{"prompt_tokens":12.5}`, `""`, `[]`, `7`, `null`, `{}`,
+		`{"prompt_tokens_details":[]}`, `{"prompt_tokens_details":{"cached_tokens":"3"}}`,
+	} {
+		f := newFakeOpenAI(t)
+		f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeSSE(w, `data: {"choices":[{"delta":{"content":"hello"}}],"usage":`+usage+"}\n\n")
+		})
+		answer, err1 := f.client("").Complete(context.Background(), "m", nil)
+		res, err2 := f.client("").StreamTurn(context.Background(), "m", nil, nil, nil)
+		if answer != "hello" || res.Content != "hello" || err1 != nil || err2 != nil {
+			t.Errorf("usage %s: %q %v, %q %v", usage, answer, err1, res.Content, err2)
+		}
+	}
+}
+
 func TestStreamUsageAnthropicStyle(t *testing.T) {
 	f := newFakeOpenAI(t)
 	f.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

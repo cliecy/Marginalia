@@ -138,7 +138,6 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, st *state) error {
 		Selection: deref(body.Selection),
 		Tools:     body.Tools,
 		SessionID: deref(body.SessionID),
-		Sessions:  st.sessions,
 	})
 	if err != nil {
 		return err // before any event, as in Python (e.g. 404 for a missing note)
