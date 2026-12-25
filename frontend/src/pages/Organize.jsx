@@ -86,6 +86,7 @@ const blank = () => ({
   summary: "",
   count: 0,
   proposals: [],
+  skipped: 0, // planned notes the agent could not write
   selected: new Set(),
   error: "",
   stopped: false,
@@ -118,6 +119,16 @@ let stepSeq = 0;
 const settle = (steps, tone = "ok") => steps.map((step) => (step.tone === "wait" ? { ...step, tone } : step));
 const step = (text, tone = "wait", note) => ({ id: ++stepSeq, text, tone, note });
 
+/** The last line of a finished run. */
+function outcome(found, skipped) {
+  const missing = skipped ? `，${skipped} 篇笔记没有写成` : "";
+  if (found.length) {
+    const unselected = skipped && found.some((p) => p.op === "delete") ? "；删除默认没有勾选，请先确认内容没有丢" : "";
+    return `生成了 ${found.length} 项修改，等你确认${missing}${unselected}`;
+  }
+  return skipped ? `没有可用的修改${missing}` : "看过了，这次不需要修改";
+}
+
 /** Stops the run in progress without reporting it (a new request replaces it). */
 function cancelRun() {
   const running = controller;
@@ -130,6 +141,9 @@ function cancelRun() {
  * the store: status → a timeline step, plan → the plan step, proposal → a
  * reviewable change (selected by default), done → the final summary,
  * error → the failure.
+ *
+ * A note the agent had to skip may be the one a deleted note was to be merged
+ * into, so from then on deletions are left for the reader to select.
  */
 async function runAgent(run, vaultKey) {
   cancelRun();
@@ -142,6 +156,7 @@ async function runAgent(run, vaultKey) {
     summary: "",
     count: 0,
     proposals: [],
+    skipped: 0,
     selected: new Set(),
     error: "",
     stopped: false,
@@ -160,7 +175,13 @@ async function runAgent(run, vaultKey) {
       { model: run.model, task: run.task, chats: run.chats, path: run.path },
       (event) => {
         if (controller !== own) return;
-        if (event.event === "status") {
+        if (event.event === "status" && event.skipped) {
+          update((s) => ({
+            skipped: s.skipped + 1,
+            selected: new Set([...s.selected].filter((i) => found[i].op !== "delete")),
+            steps: [...settle(s.steps, "aside"), step(event.message, "bad")],
+          }));
+        } else if (event.event === "status") {
           update((s) => ({ steps: [...settle(s.steps), step(event.message)] }));
         } else if (event.event === "plan") {
           update((s) => ({
@@ -171,7 +192,10 @@ async function runAgent(run, vaultKey) {
         } else if (event.event === "proposal") {
           found.push(event.proposal);
           const index = found.length - 1;
-          update((s) => ({ proposals: [...found], selected: new Set([...s.selected, index]), steps: settle(s.steps) }));
+          update((s) => {
+            const on = !(s.skipped && event.proposal.op === "delete");
+            return { proposals: [...found], selected: on ? new Set([...s.selected, index]) : s.selected, steps: settle(s.steps) };
+          });
         } else if (event.event === "done") {
           if (event.summary) update({ summary: event.summary });
         } else if (event.event === "error") {
@@ -191,11 +215,12 @@ async function runAgent(run, vaultKey) {
       ? step(failure, "bad")
       : stopped
         ? step("已停止", "aside")
-        : step(found.length ? `生成了 ${found.length} 项修改，等你确认` : "看过了，这次不需要修改", "ok");
+        : step(outcome(found, s.skipped), s.skipped && !found.length ? "bad" : "ok");
     return { phase: "review", steps: [...settle(s.steps, failure ? "bad" : stopped ? "aside" : "ok"), tail], error: failure, stopped, endedAt: Date.now() };
   });
   if (!mountedPages && !stopped) {
     if (failure) toast.err(`整理失败：${failure}`);
+    else if (state.skipped) toast.err(`有 ${state.skipped} 篇笔记没有写成，回「整理知识库」查看`);
     else toast.ok(found.length ? `整理方案已生成：${found.length} 项修改，回「整理知识库」确认` : "整理完成：AI 认为不需要修改");
   }
 }
@@ -714,9 +739,12 @@ export default function Organize({ request, onRequestConsumed }) {
         ? "已停止"
         : s.proposals.length
           ? `${s.proposals.length} 项修改等你确认`
-          : "不需要修改";
-  const headTone = running ? "accent" : s.error ? "red" : s.stopped ? "grey" : "green";
-  const headIcon = s.error ? "alert-circle" : s.stopped ? "minus" : "check";
+          : s.skipped
+            ? "笔记没有写成"
+            : "不需要修改";
+  const failed = s.error || (s.skipped > 0 && !s.proposals.length && !s.stopped);
+  const headTone = running ? "accent" : failed ? "red" : s.stopped ? "grey" : "green";
+  const headIcon = failed ? "alert-circle" : s.stopped ? "minus" : "check";
 
   const runView = (
     <>
@@ -786,7 +814,7 @@ export default function Organize({ request, onRequestConsumed }) {
         </>
       )}
 
-      {reviewing && !s.proposals.length && !s.error && !s.stopped && (
+      {reviewing && !s.proposals.length && !s.skipped && !s.error && !s.stopped && (
         <EmptyState icon="check-circle" title="知识库已经很整齐了" actions={<Button icon="edit" onClick={backToSetup}>换个任务</Button>}>
           AI 看过了这次的任务，认为不需要改动任何文件。
         </EmptyState>

@@ -70,6 +70,7 @@ type streamChunk struct {
 		Delta struct {
 			Content any `json:"content"`
 		} `json:"delta"`
+		FinishReason any `json:"finish_reason"`
 	} `json:"choices"`
 	Usage json.RawMessage `json:"usage"`
 	Error json.RawMessage `json:"error"`
@@ -105,13 +106,14 @@ type turnStreamChunk struct {
 // Errors from onDelta are returned unchanged; read errors go through
 // readErr, which turns them into user-facing errors.
 func readStream(body io.Reader, onDelta func(string) error, readErr func(error) error) error {
-	_, err := readStreamUsage(body, onDelta, readErr)
+	_, _, err := readTextStream(body, onDelta, readErr)
 	return err
 }
 
-func readStreamUsage(body io.Reader, onDelta func(string) error, readErr func(error) error) (Usage, error) {
-	var usage Usage
-	err := scanSSE(body, readErr, func(data string) error {
+// readTextStream is readStream that also returns the usage and the finish
+// reason, "" when the service sent none.
+func readTextStream(body io.Reader, onDelta func(string) error, readErr func(error) error) (usage Usage, finishReason string, err error) {
+	err = scanSSE(body, readErr, func(data string) error {
 		var chunk streamChunk
 		if json.Unmarshal([]byte(data), &chunk) != nil {
 			return nil
@@ -128,10 +130,27 @@ func readStreamUsage(body io.Reader, onDelta func(string) error, readErr func(er
 					return err
 				}
 			}
+			if reason, ok := choice.FinishReason.(string); ok && reason != "" {
+				finishReason = reason
+			}
 		}
 		return nil
 	})
-	return usage, err
+	return usage, finishReason, err
+}
+
+// cutOff reports whether a finish reason says that the answer is not whole.
+// These are the values in the documentation of OpenAI, DeepSeek, Mistral and
+// OpenRouter, and the names Anthropic and Gemini use for "length", which some
+// gateways pass on. A missing or unknown reason is not a sign of anything:
+// many services send none.
+func cutOff(finishReason string) bool {
+	switch strings.ToLower(finishReason) {
+	case "length", "model_length", "max_tokens", "max_output_tokens",
+		"content_filter", "error", "aborted", "insufficient_system_resource":
+		return true
+	}
+	return false
 }
 
 // readTurnStream parses an OpenAI SSE completion stream that may include both

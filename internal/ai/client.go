@@ -63,6 +63,11 @@ func (e *Error) Unwrap() error { return e.Err }
 // base URL, or no key for an endpoint that is not on the loopback interface.
 var ErrNotConfigured = errors.New("ai: not configured")
 
+// ErrCutOff is wrapped by the errors for an answer that began but is not
+// whole: the connection broke, or Complete got a finish reason such as
+// "length".
+var ErrCutOff = errors.New("ai: answer cut off")
+
 // errIdle is the cancellation cause used when the AI service stops sending.
 var errIdle = errors.New("ai: read timeout")
 
@@ -453,6 +458,13 @@ func (c *Client) cacheKeyFor(ctx context.Context) string {
 // It returns when the service sends [DONE] or closes the stream, when
 // onDelta fails (its error is returned) or when ctx ends (ctx.Err()).
 func (c *Client) Stream(ctx context.Context, model string, messages []Message, onDelta func(delta string) error) error {
+	_, err := c.streamText(ctx, model, messages, onDelta)
+	return err
+}
+
+// streamText is Stream that also returns the finish reason, "" when the
+// service sent none.
+func (c *Client) streamText(ctx context.Context, model string, messages []Message, onDelta func(delta string) error) (finishReason string, err error) {
 	if model == "" {
 		model = c.defaultModel
 	}
@@ -468,15 +480,15 @@ func (c *Client) Stream(ctx context.Context, model string, messages []Message, o
 		r.withoutKey = plain
 	}
 	var usage Usage
-	err := c.streamChat(ctx, r, onDelta, func(body io.Reader, onDelta func(string) error, readErr func(error) error) error {
+	err = c.streamChat(ctx, r, onDelta, func(body io.Reader, onDelta func(string) error, readErr func(error) error) error {
 		var rerr error
-		usage, rerr = readStreamUsage(body, onDelta, readErr)
+		usage, finishReason, rerr = readTextStream(body, onDelta, readErr)
 		return rerr
 	})
 	if err == nil {
 		logUsage(model, SessionFromContext(ctx), usage)
 	}
-	return err
+	return finishReason, err
 }
 
 // StreamTurn sends a streaming chat completion with optional tool definitions,
@@ -628,7 +640,7 @@ func (c *Client) attempt(ctx context.Context, body any, onDelta func(string) err
 		if stop := interrupted(resp); stop != nil {
 			return stop
 		}
-		return &Error{Message: "读取 AI 响应失败：" + err.Error(), Err: err}
+		return &Error{Message: "读取 AI 响应失败：" + err.Error(), Err: errors.Join(ErrCutOff, err)}
 	})
 	if err != nil {
 		detail = err.Error()
@@ -658,15 +670,19 @@ func logUsage(model, session string, u Usage) {
 	slog.Info("ai: usage", args...)
 }
 
-// Complete is Stream collecting the whole answer.
+// Complete is Stream collecting the whole answer. An answer that the service
+// says is not whole is an error wrapping ErrCutOff.
 func (c *Client) Complete(ctx context.Context, model string, messages []Message) (string, error) {
 	var out strings.Builder
-	err := c.Stream(ctx, model, messages, func(delta string) error {
+	reason, err := c.streamText(ctx, model, messages, func(delta string) error {
 		out.WriteString(delta)
 		return nil
 	})
 	if err != nil {
 		return "", err
+	}
+	if cutOff(reason) {
+		return "", &Error{Message: "AI 没有写完回答就停了（" + reason + "），请缩小任务范围或换一个模型再试", Err: ErrCutOff}
 	}
 	return out.String(), nil
 }

@@ -1161,10 +1161,11 @@
       "AgentEvent": {
         "type": "object",
         "required": ["event"],
-        "description": "整理知识库的一个事件：status {message}、plan {summary, count}、proposal {proposal}、done {summary, chats}、error {message}",
+        "description": "整理知识库的一个事件：status {message, skipped?}、plan {summary, count}、proposal {proposal}、done {summary, chats}、error {message}",
         "properties": {
           "event": { "type": "string", "enum": ["status", "plan", "proposal", "done", "error"] },
           "message": { "type": "string" },
+          "skipped": { "type": "string", "description": "status：计划要写、但因为太长、内容为空或没有写完而跳过的笔记" },
           "summary": { "type": "string" },
           "count": { "type": "integer" },
           "proposal": { "$ref": "#/components/schemas/Proposal" },

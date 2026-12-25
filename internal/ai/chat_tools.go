@@ -211,7 +211,13 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 			if err := emitChecked(ChatEvent{Status: ws.statusFor(tc)}); err != nil {
 				return err
 			}
-			out := ws.exec(tc)
+			var out string
+			if cutOff(res.FinishReason) && changesNotes(tc.Function.Name) {
+				// Its arguments may parse and still lack the end of the text.
+				out = toolErr(errors.New("这次回答没有写完就中断了，参数可能不完整，没有执行。请重新调用；内容很长时分成几次 edit_note"))
+			} else {
+				out = ws.exec(tc)
+			}
 			msgs = append(msgs, ToolMessage{
 				Role:       RoleTool,
 				ToolCallID: tc.ID,
@@ -493,6 +499,15 @@ func (w *chatWorkspace) exec(tc ToolCall) string {
 	return out
 }
 
+// changesNotes reports whether a tool stages a change.
+func changesNotes(tool string) bool {
+	switch tool {
+	case "edit_note", "write_note", "move_note", "delete_note":
+		return true
+	}
+	return false
+}
+
 func toolErr(err error) string {
 	return "工具调用失败：" + err.Error()
 }
@@ -765,6 +780,9 @@ func (w *chatWorkspace) editNote(args map[string]any) (string, error) {
 	if updated == cur {
 		return "", errors.New("修改后内容无变化")
 	}
+	if blankNote(updated) {
+		return "", errors.New("修改后笔记会变成空白，没有执行。如果要删除整篇笔记，请用 delete_note")
+	}
 	if opKind == OpUpdate && updated == before {
 		w.removeProposal(clean)
 		return "修改后与原笔记内容一致，已取消暂存修改", nil
@@ -798,7 +816,7 @@ func (w *chatWorkspace) writeNote(args map[string]any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(rawContent) == "" {
+	if blankNote(rawContent) {
 		return "", errors.New("content 不能为空")
 	}
 	if w.movedTo[clean] != "" {
