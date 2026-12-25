@@ -389,6 +389,9 @@ type TurnResult struct {
 	// the results of the tool calls, else nil. It is not for the user, the
 	// chat file or the log.
 	Reasoning *string
+	// Accepted is whether the service took the request (HTTP 200), even when
+	// the answer then broke off.
+	Accepted bool
 }
 
 // sessionKey carries the conversation or agent session ID through context.
@@ -535,6 +538,7 @@ func (c *Client) StreamTurn(ctx context.Context, model string, messages []ToolMe
 	err := c.streamChat(ctx, r, onDelta, func(body io.Reader, onDelta func(string) error, readErr func(error) error) error {
 		var rerr error
 		res, rerr = readTurnStream(body, onDelta, readErr)
+		res.Accepted = true
 		return rerr
 	})
 	if !c.wantsReasoning {

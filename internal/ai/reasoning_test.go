@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // rawService is a fake AI service that records the exact bytes of every
@@ -182,25 +183,40 @@ func TestDeepSeekWithoutThinking(t *testing.T) {
 	}
 }
 
-// The closing request at the round limit has no tools, so it needs no
-// reasoning.
+// The closing request at the round limit has no tools, but it still carries the
+// reasoning: DeepSeek's published converter refuses it otherwise, and its guide
+// says that reasoning it does not need is ignored. A service that refuses it
+// there is asked once more without it.
 func TestDeepSeekClosingRequest(t *testing.T) {
-	s := newRawService(t, func(w http.ResponseWriter, _ int, body map[string]any) {
-		if body["tools"] != nil {
-			writeSSE(w, reasoningEvent(secret)+toolEvent("read_note", readArgs)+doneEvent)
-			return
-		}
-		writeSSE(w, deltaEvent("总结")+doneEvent)
-	})
-	events, err := askChat(t, s.client(deepSeek))
-	if err != nil || !strings.Contains(events, "总结") || len(s.bodies) != maxChatToolRounds+1 {
-		t.Fatalf("%d requests, %v, events %s", len(s.bodies), err, events)
-	}
-	if last := s.bodies[maxChatToolRounds]; strings.Contains(last, "reasoning_content") {
-		t.Error("the closing request has reasoning")
-	}
-	if before := s.bodies[maxChatToolRounds-1]; strings.Count(before, secret) != maxChatToolRounds-1 {
-		t.Error("the last request with tools lacks reasoning")
+	for _, c := range []struct {
+		name     string
+		refused  bool // whether the closing request is refused with or without reasoning
+		requests int
+	}{
+		{"without reasoning", false, maxChatToolRounds + 1},
+		{"with reasoning", true, maxChatToolRounds + 2},
+	} {
+		t.Run("refused "+c.name, func(t *testing.T) {
+			var s *rawService
+			s = newRawService(t, func(w http.ResponseWriter, n int, body map[string]any) {
+				switch {
+				case body["tools"] != nil:
+					writeSSE(w, reasoningEvent(secret)+toolEvent("read_note", readArgs)+doneEvent)
+				case strings.Contains(s.bodies[n], "reasoning_content") == c.refused:
+					w.WriteHeader(400)
+					io.WriteString(w, "reasoning_content")
+				default:
+					writeSSE(w, deltaEvent("总结")+doneEvent)
+				}
+			})
+			events, err := askChat(t, s.client(deepSeek))
+			if err != nil || !strings.Contains(events, "总结") || len(s.bodies) != c.requests {
+				t.Fatalf("%d requests, %v, events %s", len(s.bodies), err, events)
+			}
+			if got := strings.Count(s.bodies[maxChatToolRounds], secret); got != maxChatToolRounds {
+				t.Errorf("the closing request has the reasoning of %d rounds", got)
+			}
+		})
 	}
 }
 
@@ -259,8 +275,71 @@ func TestReasoningRefusedTwice(t *testing.T) {
 	}
 }
 
-// In a later question the reasoning of the earlier answer is gone. DeepSeek
-// then refuses tools, and the question is answered without them, as before.
+// A busy or unreachable service says nothing about the request, so the first
+// error stays. An answer that began and broke off is reported as such.
+func TestReasoningRetryKeepsTheReason(t *testing.T) {
+	status := func(code int) func(http.ResponseWriter) {
+		return func(w http.ResponseWriter) { w.WriteHeader(code); io.WriteString(w, "busy") }
+	}
+	for _, c := range []struct {
+		name  string
+		retry func(w http.ResponseWriter)
+		want  string
+	}{
+		{"401", status(401), "context too long"},
+		{"429", status(429), "context too long"},
+		{"503", status(503), "context too long"},
+		{"no response", hangUp, "context too long"},
+		{"error in the stream", func(w http.ResponseWriter) { writeSSE(w, errorEvent) }, "upstream died"},
+		{"broken before any text", func(w http.ResponseWriter) { writeSSE(w, reasoningEvent("x")); hangUp(w) }, "读取 AI 响应失败"},
+		{"broken after some text", func(w http.ResponseWriter) { writeSSE(w, deltaEvent("半")); hangUp(w) }, "读取 AI 响应失败"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newRawService(t, func(w http.ResponseWriter, n int, _ map[string]any) {
+				switch n {
+				case 0:
+					writeSSE(w, reasoningEvent(secret)+toolEvent("read_note", readArgs)+doneEvent)
+				case 1:
+					w.WriteHeader(400)
+					io.WriteString(w, "context too long")
+				default:
+					c.retry(w)
+				}
+			})
+			_, err := askChat(t, s.client(deepSeek))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%d requests, err %v, want %q", len(s.bodies), err, c.want)
+			}
+		})
+	}
+}
+
+func TestReasoningRetryCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := newRawService(t, func(w http.ResponseWriter, n int, _ map[string]any) {
+		switch n {
+		case 0:
+			writeSSE(w, reasoningEvent(secret)+toolEvent("read_note", readArgs)+doneEvent)
+		case 1:
+			w.WriteHeader(400)
+		default:
+			cancel()
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	err := RunChat(ctx, s.client(deepSeek), chatTestVault(t), 20000,
+		ChatRequest{Model: "m", History: []Message{{Role: RoleUser, Content: "x"}}, Scope: ScopeVault}, func(ChatEvent) error { return nil })
+	if err != context.Canceled {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// The guide says that requests with tools need the reasoning of earlier
+// questions too, which the app does not keep. Others have measured that the
+// service accepts such requests, with tools. This covers the documented rule,
+// not observed behaviour: if the service did refuse, the question would still
+// be answered, without tools.
 func TestDeepSeekLaterQuestion(t *testing.T) {
 	s := newRawService(t, func(w http.ResponseWriter, _ int, body map[string]any) {
 		if body["tools"] != nil {
