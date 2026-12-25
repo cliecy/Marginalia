@@ -225,7 +225,11 @@ async function runAgent(run, vaultKey) {
   }
 }
 
-/** Writes the selected proposals (POST /api/ai/apply) and tells the app what changed. */
+/**
+ * Writes the selected proposals (POST /api/ai/apply) and tells the app what
+ * changed. The run's chats are marked as organized, unless a note was skipped:
+ * what they say may not be in any note yet.
+ */
 async function applySelected(ctx) {
   const s = state;
   const chosen = s.proposals.filter((_, i) => s.selected.has(i));
@@ -234,7 +238,7 @@ async function applySelected(ctx) {
   try {
     await ctx.flushEdits();
     const operations = chosen.map(({ before, ...op }) => op); // eslint-disable-line no-unused-vars
-    const result = await api.applyChangeset({ summary: s.summary, operations, chats: s.run?.chats || [] });
+    const result = await api.applyChangeset({ summary: s.summary, operations, chats: s.skipped ? [] : s.run?.chats || [] });
     const touched = result?.touched || [];
     update({ phase: "done", applied: chosen, touched });
     toast.ok(`已写入 ${touched.length} 个文件，并提交到 git`);
@@ -831,6 +835,7 @@ export default function Organize({ request, onRequestConsumed }) {
         <div className="org-apply">
           <span className="org-foot-note">
             <Icon name="info" size={12} />
+            {s.skipped > 0 && s.run?.chats?.length > 0 && "有笔记没有写成，来源对话不会标记为已整理。"}
             写入前会再核对一次：生成之后又被改过的笔记不会被覆盖。
           </span>
           <Button variant="ghost" onClick={discard} disabled={applying}>

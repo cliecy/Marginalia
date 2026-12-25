@@ -5,16 +5,16 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-const state = vi.hoisted(() => ({ events: [] }));
+const state = vi.hoisted(() => ({ events: [], chats: [], apply: null }));
 
 vi.mock("./Organize.css", () => ({}));
 vi.mock("../app/AppContext.jsx", () => ({
-  useApp: () => ({ me: { ai_configured: true, default_model: "m", vault: { path: "/v" } }, chats: [], files: [], inbox: 0, reloadInbox: () => {} }),
+  useApp: () => ({ me: { ai_configured: true, default_model: "m", vault: { path: "/v" } }, chats: state.chats, files: [], inbox: state.chats.length, reloadInbox: () => {}, flushEdits: async () => {}, notifyVaultChanged: () => {} }),
 }));
 vi.mock("../app/hooks.js", () => ({ useModels: () => ({ models: ["m"], labels: {}, default: "m" }) }));
 vi.mock("../shell/Topbar.jsx", () => ({ TopbarActions: () => null }));
 vi.mock("../lib/api.js", () => ({
-  api: {},
+  api: { applyChangeset: (body) => state.apply(body) },
   stream: async (_url, _body, onEvent) => state.events.forEach(onEvent),
 }));
 
@@ -23,6 +23,8 @@ let host;
 let Organize;
 
 beforeEach(async () => {
+  state.chats = [];
+  state.apply = vi.fn(async () => ({ touched: ["B.md"] }));
   vi.resetModules(); // the run lives in the module
   Organize = (await import("./Organize.jsx")).default;
   host = document.body.appendChild(document.createElement("div"));
@@ -66,4 +68,29 @@ it("does not call the vault tidy when the only note was skipped", async () => {
 it("says that nothing needs to change when nothing does", async () => {
   await run(done);
   expect(host.textContent).toContain("知识库已经很整齐了");
+});
+
+const keepsChats = "来源对话不会标记为已整理";
+const chat = { path: "Chats/a.md", title: "a", status: "inbox", updated: "2026-12-25 10:00" };
+async function applyAll() {
+  const button = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("应用选中的"));
+  await act(async () => button.click());
+  expect(state.apply).toHaveBeenCalledTimes(1);
+  return state.apply.mock.calls[0][0];
+}
+
+it("does not mark the chats as organized when a note was skipped, and says so", async () => {
+  state.chats = [chat];
+  await run(skipped, proposal("create", "B.md"), done);
+  expect(host.textContent).toContain(keepsChats);
+  const body = await applyAll();
+  expect(body.chats).toEqual([]);
+  expect(body.operations.map((op) => op.path)).toEqual(["B.md"]);
+});
+
+it("marks the chats as organized when every note was written", async () => {
+  state.chats = [chat];
+  await run(proposal("create", "B.md"), done);
+  expect(host.textContent).not.toContain(keepsChats);
+  expect((await applyAll()).chats).toEqual(["Chats/a.md"]);
 });
