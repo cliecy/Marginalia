@@ -65,8 +65,11 @@ var ErrNotConfigured = errors.New("ai: not configured")
 
 // ErrCutOff is wrapped by the errors for an answer that began but is not
 // whole: the connection broke, or Complete got a finish reason such as
-// "length".
+// "length" or an error event after some text.
 var ErrCutOff = errors.New("ai: answer cut off")
+
+// errReported is wrapped by the error for an error event inside a stream.
+var errReported = errors.New("ai: error event in the stream")
 
 // errIdle is the cancellation cause used when the AI service stops sending.
 var errIdle = errors.New("ai: read timeout")
@@ -671,13 +674,17 @@ func logUsage(model, session string, u Usage) {
 }
 
 // Complete is Stream collecting the whole answer. An answer that the service
-// says is not whole is an error wrapping ErrCutOff.
+// says is not whole, or that an error event breaks off, is an error wrapping
+// ErrCutOff.
 func (c *Client) Complete(ctx context.Context, model string, messages []Message) (string, error) {
 	var out strings.Builder
 	reason, err := c.streamText(ctx, model, messages, func(delta string) error {
 		out.WriteString(delta)
 		return nil
 	})
+	if errors.Is(err, errReported) && out.Len() > 0 {
+		return "", &Error{Message: err.Error(), Err: errors.Join(ErrCutOff, err)}
+	}
 	if err != nil {
 		return "", err
 	}

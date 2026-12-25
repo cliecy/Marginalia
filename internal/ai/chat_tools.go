@@ -207,14 +207,13 @@ func (p *PreparedChat) Run(ctx context.Context, llm TurnStreamer, emit func(Chat
 			ToolCalls: res.ToolCalls,
 		})
 
-		for _, tc := range res.ToolCalls {
+		for i, tc := range res.ToolCalls {
 			if err := emitChecked(ChatEvent{Status: ws.statusFor(tc)}); err != nil {
 				return err
 			}
 			var out string
-			if cutOff(res.FinishReason) && changesNotes(tc.Function.Name) {
-				// Its arguments may parse and still lack the end of the text.
-				out = toolErr(errors.New("这次回答没有写完就中断了，参数可能不完整，没有执行。请重新调用；内容很长时分成几次 edit_note"))
+			if err := refuseCutOff(res, i); err != nil {
+				out = toolErr(err)
 			} else {
 				out = ws.exec(tc)
 			}
@@ -497,6 +496,24 @@ func (w *chatWorkspace) exec(tc ToolCall) string {
 		return toolErr(err)
 	}
 	return out
+}
+
+// refuseCutOff returns why call i of a turn must not run, or nil. In a turn
+// that was cut off only the last call can be incomplete, even when its
+// arguments parse. A deletion is refused wherever it stands: the text it
+// relies on may be in the call that was lost. A move keeps the text, so it may
+// run.
+func refuseCutOff(res TurnResult, i int) error {
+	name := res.ToolCalls[i].Function.Name
+	switch {
+	case !cutOff(res.FinishReason) || !changesNotes(name):
+		return nil
+	case name == "delete_note":
+		return errors.New("这次回答没有写完就中断了，后面的修改可能丢失，为了不丢内容，没有执行删除。请先完成其他修改，再单独调用 delete_note")
+	case i == len(res.ToolCalls)-1:
+		return errors.New("这次回答没有写完就中断了，这个调用的参数可能不完整，没有执行。请重新调用，并减少每次回答里的调用，例如一次只改一篇笔记；内容很长时先写一部分，再用 edit_note 补充")
+	}
+	return nil
 }
 
 // changesNotes reports whether a tool stages a change.

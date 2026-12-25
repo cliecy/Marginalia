@@ -119,11 +119,14 @@ let stepSeq = 0;
 const settle = (steps, tone = "ok") => steps.map((step) => (step.tone === "wait" ? { ...step, tone } : step));
 const step = (text, tone = "wait", note) => ({ id: ++stepSeq, text, tone, note });
 
+/** Whether applying a change takes text out of a note. A changed line counts: its old text goes. */
+const removesText = (p) => p.op === "delete" || (p.op === "update" && diffStats(p.before, p.after).removed > 0);
+
 /** The last line of a finished run. */
 function outcome(found, skipped) {
   const missing = skipped ? `，${skipped} 篇笔记没有写成` : "";
   if (found.length) {
-    const unselected = skipped && found.some((p) => p.op === "delete") ? "；删除默认没有勾选，请先确认内容没有丢" : "";
+    const unselected = skipped && found.some(removesText) ? "。会删掉内容的修改默认没有勾选，请先确认内容没有丢" : "";
     return `生成了 ${found.length} 项修改，等你确认${missing}${unselected}`;
   }
   return skipped ? `没有可用的修改${missing}` : "看过了，这次不需要修改";
@@ -142,8 +145,9 @@ function cancelRun() {
  * reviewable change (selected by default), done → the final summary,
  * error → the failure.
  *
- * A note the agent had to skip may be the one a deleted note was to be merged
- * into, so from then on deletions are left for the reader to select.
+ * A note the agent had to skip may be the one that text was to be moved into,
+ * so once there is one, changes that remove text are left for the reader to
+ * select.
  */
 async function runAgent(run, vaultKey) {
   cancelRun();
@@ -178,7 +182,7 @@ async function runAgent(run, vaultKey) {
         if (event.event === "status" && event.skipped) {
           update((s) => ({
             skipped: s.skipped + 1,
-            selected: new Set([...s.selected].filter((i) => found[i].op !== "delete")),
+            selected: new Set([...s.selected].filter((i) => !removesText(found[i]))),
             steps: [...settle(s.steps, "aside"), step(event.message, "bad")],
           }));
         } else if (event.event === "status") {
@@ -193,7 +197,7 @@ async function runAgent(run, vaultKey) {
           found.push(event.proposal);
           const index = found.length - 1;
           update((s) => {
-            const on = !(s.skipped && event.proposal.op === "delete");
+            const on = !(s.skipped && removesText(event.proposal));
             return { proposals: [...found], selected: on ? new Set([...s.selected, index]) : s.selected, steps: settle(s.steps) };
           });
         } else if (event.event === "done") {
@@ -220,6 +224,7 @@ async function runAgent(run, vaultKey) {
   });
   if (!mountedPages && !stopped) {
     if (failure) toast.err(`整理失败：${failure}`);
+    else if (state.skipped && found.length) toast.ok(`整理方案已生成：${found.length} 项修改，另有 ${state.skipped} 篇笔记没有写成，回「整理知识库」确认`);
     else if (state.skipped) toast.err(`有 ${state.skipped} 篇笔记没有写成，回「整理知识库」查看`);
     else toast.ok(found.length ? `整理方案已生成：${found.length} 项修改，回「整理知识库」确认` : "整理完成：AI 认为不需要修改");
   }

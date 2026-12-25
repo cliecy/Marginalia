@@ -120,7 +120,7 @@ func readTextStream(body io.Reader, onDelta func(string) error, readErr func(err
 		}
 		if len(chunk.Choices) == 0 {
 			if msg := streamError(chunk.Error); msg != "" {
-				return &Error{Message: "AI 返回错误：" + msg}
+				return &Error{Message: "AI 返回错误：" + msg, Err: errReported}
 			}
 		}
 		readUsage(chunk.Usage, &usage)
@@ -140,14 +140,16 @@ func readTextStream(body io.Reader, onDelta func(string) error, readErr func(err
 }
 
 // cutOff reports whether a finish reason says that the answer is not whole.
-// These are the values in the documentation of OpenAI, DeepSeek, Mistral and
-// OpenRouter, and the names Anthropic and Gemini use for "length", which some
-// gateways pass on. A missing or unknown reason is not a sign of anything:
-// many services send none.
+// These are the values in the documentation of OpenAI, DeepSeek, Mistral,
+// OpenRouter and Zhipu, and the names Anthropic and Gemini use for "length",
+// which some gateways pass on. Gemini adds a detail after a colon, as in
+// "content_filter: RECITATION". A missing or unknown reason is not a sign of
+// anything: many services send none.
 func cutOff(finishReason string) bool {
-	switch strings.ToLower(finishReason) {
-	case "length", "model_length", "max_tokens", "max_output_tokens",
-		"content_filter", "error", "aborted", "insufficient_system_resource":
+	reason, _, _ := strings.Cut(strings.ToLower(finishReason), ":")
+	switch strings.TrimSpace(reason) {
+	case "length", "model_length", "max_tokens", "max_output_tokens", "model_context_window_exceeded",
+		"content_filter", "sensitive", "error", "network_error", "aborted", "insufficient_system_resource":
 		return true
 	}
 	return false
@@ -169,7 +171,7 @@ func readTurnStream(body io.Reader, onDelta func(string) error, readErr func(err
 		}
 		if len(chunk.Choices) == 0 {
 			if msg := streamError(chunk.Error); msg != "" {
-				return &Error{Message: "AI 返回错误：" + msg}
+				return &Error{Message: "AI 返回错误：" + msg, Err: errReported}
 			}
 		}
 		readUsage(chunk.Usage, &usage)

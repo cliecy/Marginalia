@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-const state = vi.hoisted(() => ({ events: [], chats: [], apply: null }));
+const state = vi.hoisted(() => ({ toasts: [], hold: null, events: [], chats: [], apply: null }));
 
 vi.mock("./Organize.css", () => ({}));
 vi.mock("../app/AppContext.jsx", () => ({
@@ -13,9 +13,16 @@ vi.mock("../app/AppContext.jsx", () => ({
 }));
 vi.mock("../app/hooks.js", () => ({ useModels: () => ({ models: ["m"], labels: {}, default: "m" }) }));
 vi.mock("../shell/Topbar.jsx", () => ({ TopbarActions: () => null }));
+vi.mock("../ui/index.js", async (importOriginal) => ({
+  ...(await importOriginal()),
+  toast: { ok: (text) => state.toasts.push(["ok", text]), err: (text) => state.toasts.push(["err", text]) },
+}));
 vi.mock("../lib/api.js", () => ({
   api: { applyChangeset: (body) => state.apply(body) },
-  stream: async (_url, _body, onEvent) => state.events.forEach(onEvent),
+  stream: async (_url, _body, onEvent) => {
+    await state.hold;
+    state.events.forEach(onEvent);
+  },
 }));
 
 let root;
@@ -24,6 +31,8 @@ let Organize;
 
 beforeEach(async () => {
   state.chats = [];
+  state.toasts = [];
+  state.hold = null;
   state.apply = vi.fn(async () => ({ touched: ["B.md"] }));
   vi.resetModules(); // the run lives in the module
   Organize = (await import("./Organize.jsx")).default;
@@ -93,4 +102,44 @@ it("marks the chats as organized when every note was written", async () => {
   await run(proposal("create", "B.md"), done);
   expect(host.textContent).not.toContain(keepsChats);
   expect((await applyAll()).chats).toEqual(["Chats/a.md"]);
+});
+
+const rewrite = (path, before, after) => ({ event: "proposal", proposal: { op: "update", path, reason: "", before, after } });
+const warning = "会删掉内容的修改默认没有勾选";
+
+it("leaves updates that remove text unselected once a note was skipped", async () => {
+  const shortened = (path) => rewrite(path, "# RL\nPPO 的独有内容\n", "# RL\n[[PPO]]\n");
+  await run(shortened("Before.md"), skipped, shortened("After.md"), rewrite("Longer.md", "# A\n", "# A\n新的一行\n"), proposal("create", "B.md"), done);
+  expect(checked()).toEqual({
+    "应用：修改 Before.md": false,
+    "应用：修改 After.md": false,
+    "应用：修改 Longer.md": true,
+    "应用：新建 B.md": true,
+  });
+  expect(host.textContent).toContain(warning);
+});
+
+it("selects updates that remove text when nothing was skipped", async () => {
+  await run(rewrite("A.md", "# A\n旧\n", "# A\n"), done);
+  expect(checked()).toEqual({ "应用：修改 A.md": true });
+  expect(host.textContent).not.toContain(warning);
+});
+
+/** Runs with the page closed and returns the toasts. */
+async function runAway(...events) {
+  let go;
+  state.hold = new Promise((resolve) => (go = resolve));
+  await run(...events);
+  await act(async () => root.render(null));
+  await act(async () => go());
+  return state.toasts;
+}
+
+it("says with the page closed how many changes wait and how many notes are missing", async () => {
+  const toasts = await runAway(proposal("create", "B.md"), skipped, proposal("create", "C.md"), done);
+  expect(toasts).toEqual([["ok", "整理方案已生成：2 项修改，另有 1 篇笔记没有写成，回「整理知识库」确认"]]);
+});
+
+it("reports an error with the page closed only when no change was proposed", async () => {
+  expect(await runAway(skipped, done)).toEqual([["err", "有 1 篇笔记没有写成，回「整理知识库」查看"]]);
 });

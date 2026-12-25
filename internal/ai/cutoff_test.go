@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,7 +14,10 @@ func finishEvent(reason string) string {
 	return `data: {"choices":[{"delta":{},"finish_reason":"` + reason + `"}]}` + "\n\n"
 }
 
-const doneEvent = "data: [DONE]\n\n"
+const (
+	doneEvent  = "data: [DONE]\n\n"
+	errorEvent = `data: {"error":{"message":"upstream died"}}` + "\n\n"
+)
 
 // hangUp breaks the connection in the middle of the answer.
 func hangUp(w http.ResponseWriter) {
@@ -67,6 +71,11 @@ func TestAgentSkipsIncompleteAnswers(t *testing.T) {
 		{"MAX_TOKENS", send(text, finishEvent("MAX_TOKENS"), doneEvent), cut},
 		{"content_filter", send(text, finishEvent("content_filter"), doneEvent), cut},
 		{"insufficient_system_resource", send(text, finishEvent("insufficient_system_resource"), doneEvent), cut},
+		{"sensitive", send(text, finishEvent("sensitive"), doneEvent), cut},
+		{"network_error", send(text, finishEvent("network_error"), doneEvent), cut},
+		{"model_context_window_exceeded", send(text, finishEvent("model_context_window_exceeded"), doneEvent), cut},
+		{"content_filter with a detail", send(text, finishEvent("content_filter: RECITATION"), doneEvent), cut},
+		{"error event after text", send(text, errorEvent), "upstream died"},
 		{"broken connection", func(w http.ResponseWriter) { writeSSE(w, text); hangUp(w) }, cut},
 
 		{"stop and [DONE]", send(text, finishEvent("stop"), doneEvent), ""},
@@ -136,6 +145,73 @@ func TestAgentCutOffPlan(t *testing.T) {
 	}
 }
 
+// An error the service reports before any text is not about this note: it still
+// ends the run.
+func TestAgentErrorEventBeforeText(t *testing.T) {
+	f := writeServer(t, func(w http.ResponseWriter) { writeSSE(w, errorEvent) })
+	payloads, err := runAgent(t, f.client("k"), agentVault(t), AgentRequest{Task: "x"})
+	if err == nil || err.Error() != "AI 返回错误：upstream died" || strings.Contains(strings.Join(payloads, ""), "skipped") {
+		t.Errorf("err %v after %q", err, payloads)
+	}
+}
+
+// The requests after a skipped note say that it was not written, so that its
+// text stays where it is. Without a skip they do not mention it.
+func TestAgentTellsWriterWhatWasSkipped(t *testing.T) {
+	const notice = "Knowledge/b.md 没有写成"
+	for _, c := range []struct {
+		name, answer string
+		want         bool
+	}{
+		{"skipped", deltaEvent("# B\n半") + finishEvent("length"), true},
+		{"written", deltaEvent("# B\n全文") + finishEvent("stop"), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var next string
+			f := newFakeOpenAI(t)
+			f.setChat(func(w http.ResponseWriter, _ *http.Request, body chatRequest) {
+				prompt := body.Messages[1].Content
+				switch {
+				case strings.Contains(prompt, PlanPrompt):
+					writeSSE(w, deltaEvent(e2ePlan)+doneEvent)
+				case strings.Contains(prompt, "## 你要写的笔记：Knowledge/b.md\n"):
+					writeSSE(w, c.answer+doneEvent)
+				default:
+					next = prompt
+					writeSSE(w, deltaEvent("# 新主题")+doneEvent)
+				}
+			})
+			if _, err := runAgent(t, f.client("k"), agentVault(t), AgentRequest{Task: "x"}); err != nil {
+				t.Fatal(err)
+			}
+			if next == "" || strings.Contains(next, notice) != c.want || strings.Contains(next, "必须留在原处") != c.want {
+				t.Errorf("the next request ends with %q", next[max(0, len(next)-600):])
+			}
+		})
+	}
+}
+
+func TestBlankNote(t *testing.T) {
+	for _, s := range []string{
+		"", " \n", "\ufeff", "\u200b\n", "\ufeff```markdown\n\u200b\n```",
+		"```", "```\n```", "``````", "```markdown```", "```markdown\n", "```Markdown\n```", "``` markdown\n```",
+		"```text\n\n```", "````markdown\n\n````", "~~~markdown\n\n~~~", "~~~", "```md\r\n\r\n```",
+	} {
+		if !blankNote(s) {
+			t.Errorf("%q has text", s)
+		}
+	}
+	for _, s := range []string{
+		"x", "# 标题", "---\ntype: note\n---",
+		"```go\nfmt.Println()\n```", "```mermaid\ngraph TD\n```", "~~~text\nx\n~~~", "````\nx\n````",
+		"```markdown\n# 标题\n```", "```markdown\n# 标题", "```x```", "```\n```\n正文",
+	} {
+		if blankNote(s) {
+			t.Errorf("%q is taken for blank", s)
+		}
+	}
+}
+
 // chatRun answers each chat turn with one of turns and returns the proposals
 // and what the last request says about the tool calls.
 func chatRun(t *testing.T, turns ...string) (proposals []*Proposal, results string, err error) {
@@ -172,10 +248,14 @@ func chatRun(t *testing.T, turns ...string) (proposals []*Proposal, results stri
 	return proposals, results, err
 }
 
-func toolEvent(name, args string) string {
-	data, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
-		"tool_calls": []any{map[string]any{"index": 0, "id": "c1", "type": "function", "function": map[string]any{"name": name, "arguments": args}}},
-	}}}})
+// toolEvent calls tools, given as name, arguments, name, arguments, …
+func toolEvent(callsAndArgs ...string) string {
+	var calls []any
+	for i := 0; i < len(callsAndArgs); i += 2 {
+		calls = append(calls, map[string]any{"index": i / 2, "id": fmt.Sprintf("c%d", i/2+1), "type": "function",
+			"function": map[string]any{"name": callsAndArgs[i], "arguments": callsAndArgs[i+1]}})
+	}
+	data, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": calls}}}})
 	return "data: " + string(data) + "\n\n"
 }
 
@@ -248,4 +328,48 @@ func TestChatRefusesIncompleteChanges(t *testing.T) {
 			t.Errorf("%d proposals, %v", len(proposals), err)
 		}
 	})
+}
+
+// Calls are written in order, so only the last call of a cut-off turn can be
+// incomplete. The ones before it count, except a deletion: what it relies on may
+// be in the call that was lost.
+func TestChatCutOffTurnKeepsWholeCalls(t *testing.T) {
+	const (
+		edit  = `{"path":"Knowledge/Cut.md","old_text":"正文","new_text":"新正文"}`
+		write = `{"path":"Knowledge/N1.md","content":"# N1"}`
+		move  = `{"path":"Knowledge/Cut.md","to":"Knowledge/Moved.md"}`
+		del   = `{"path":"Knowledge/Cut.md"}`
+		cut   = `{"path":"Knowledge/N2.md","content":"# N2 写到`
+	)
+	for _, c := range []struct {
+		name  string
+		calls []string
+		want  string
+	}{
+		{"edit, write, cut write", []string{"edit_note", edit, "write_note", write, "write_note", cut}, "update Knowledge/Cut.md,create Knowledge/N1.md"},
+		{"move, cut write", []string{"move_note", move, "write_note", cut}, "move Knowledge/Cut.md"},
+		{"repaired last call", []string{"write_note", write, "write_note", cut + `"}`}, "create Knowledge/N1.md"},
+		{"delete, cut write", []string{"delete_note", del, "write_note", cut}, ""},
+		{"delete, write, read", []string{"delete_note", del, "write_note", write, "read_note", `{"path":"Knowledge/N1.md"}`}, "create Knowledge/N1.md"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			proposals, results, err := chatRun(t, toolEvent(c.calls...)+finishEvent("length")+doneEvent, deltaEvent("好")+doneEvent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, p := range proposals {
+				got = append(got, p.Op+" "+p.Path)
+			}
+			if strings.Join(got, ",") != c.want {
+				t.Errorf("proposals %q, want %s", got, c.want)
+			}
+			if c.calls[len(c.calls)-2] == "write_note" && !strings.Contains(results, "一次只改一篇笔记") {
+				t.Errorf("the model is not told to send fewer calls: %q", results)
+			}
+			if c.calls[0] == "delete_note" && !strings.Contains(results, "没有执行删除") {
+				t.Errorf("the model is not told why the deletion was refused: %q", results)
+			}
+		})
+	}
 }
